@@ -443,6 +443,23 @@ mod tests {
     }
 
     #[test]
+    fn photo_lab_filters_run_change_pixels_and_undo() {
+        for (id, params) in [
+            ("filter.pixelate.dither", json!({"algorithm": "atkinson", "scale": 2})),
+            ("filter.pixelate.dither", json!({"algorithm": "bayer4", "mode": "grade", "levels": 3})),
+            ("filter.noise.skinSmoothing", json!({"skinOnly": false, "amount": 100, "texture": 0})),
+        ] {
+            let mut s = session();
+            paint_pattern(&mut s);
+            let before = active_pixels(&s);
+            s.execute(id, params).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_ne!(active_pixels(&s), before, "{id} changed nothing");
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(active_pixels(&s), before, "{id} undo");
+        }
+    }
+
+    #[test]
     fn preset_filters_record_their_own_name() {
         // #528: one-step presets run a generic algorithm but name the step after themselves;
         // the generic commands keep the algorithm's name.

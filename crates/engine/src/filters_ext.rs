@@ -93,6 +93,27 @@ pub fn params_for(id: &str, p: &Value) -> Option<FilterParams> {
             },
             seed: seed(p),
         },
+        "filter.pixelate.dither" => FilterParams::Dither {
+            algo: algo::DitherAlgo::from_id(s(p, "algorithm", "floydSteinberg")),
+            scale: i(p, "scale", 1).clamp(1, 64) as i32,
+            levels: i(p, "levels", 2).clamp(2, 256) as u32,
+            tonal: s(p, "mode", "tonal") != "grade",
+            black: f(p, "black", 0.0).clamp(0.0, 0.99),
+            white: f(p, "white", 1.0).clamp(0.01, 1.0),
+            mid: f(p, "midtones", 1.0).clamp(0.1, 9.99),
+            invert: b(p, "invert", false),
+            dark: colour(p, "dark", BLACK),
+            light: colour(p, "light", WHITE),
+            amount: f(p, "amount", 100.0).clamp(0.0, 100.0),
+        },
+        "filter.noise.skinSmoothing" => FilterParams::SkinSmooth {
+            radius: f(p, "radius", 6.0).clamp(1.0, 40.0),
+            threshold: f(p, "threshold", 24.0).clamp(1.0, 255.0),
+            amount: f(p, "amount", 70.0).clamp(0.0, 100.0),
+            texture: f(p, "texture", 25.0).clamp(0.0, 100.0),
+            tolerance: f(p, "tolerance", 40.0).clamp(0.0, 100.0),
+            skin_only: b(p, "skinOnly", true),
+        },
         "filter.pixelate.pointillize" => {
             FilterParams::Pointillize { cell_size: f(p, "cellSize", 5.0).clamp(3.0, 300.0), seed: seed(p), background: colour(p, "background", WHITE) }
         }
@@ -542,6 +563,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mezzotint…",
             ["Filter", "Pixelate"],
             r##"{"type":"fineDots|mediumDots|grainyDots|coarseDots|shortLines|mediumLines|longLines|shortStrokes|mediumStrokes|longStrokes","seed":u32=0}"##
+        ),
+        cmd!(
+            "filter.pixelate.dither",
+            "Dither…",
+            ["Filter", "Pixelate"],
+            r##"{"algorithm":"floydSteinberg|atkinson|sierra|stucki|burkes|bayer2|bayer4|bayer8|halftone|noise","mode":"tonal|grade","scale":1..64=1,"levels":2..256=2,"black":0..0.99=0,"white":0.01..1=1,"midtones":0.1..9.99=1,"invert":bool,"dark":json,"light":json,"amount":0..100=100}"##
+        ),
+        cmd!(
+            "filter.noise.skinSmoothing",
+            "Skin Smoothing…",
+            ["Filter", "Noise"],
+            r##"{"radius":1..40=6,"threshold":1..255=24,"amount":0..100=70,"texture":0..100=25,"tolerance":0..100=40,"skinOnly":bool=true}"##
         ),
         cmd!("filter.pixelate.pointillize", "Pointillize…", ["Filter", "Pixelate"], r##"{"cellSize":3..300=5,"seed":u32=0,"background":json}"##),
         // Stylize

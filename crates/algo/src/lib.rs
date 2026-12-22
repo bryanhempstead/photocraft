@@ -47,6 +47,7 @@ mod other2;
 pub mod paint;
 pub mod panorama;
 pub mod perspective;
+mod photo_fx;
 mod photo_util;
 mod pixelate;
 pub mod poisson;
@@ -79,6 +80,7 @@ pub mod wideangle;
 pub use artistic::{GALLERY_CATEGORIES, GalleryEffect, GalleryFilter, GalleryParam, GalleryParamKind};
 pub use image::{Edge, Image};
 pub use params_ext::*;
+pub use photo_fx::DitherAlgo;
 
 mod params_ext;
 
@@ -510,6 +512,29 @@ pub enum FilterParams {
         interpolate: bool,
     },
     NtscColors,
+    /// DitherTone-style dither. Levels/black/white/mid in 0–1, `scale` in pixels, `amount` 0–100.
+    Dither {
+        algo: DitherAlgo,
+        scale: i32,
+        levels: u32,
+        tonal: bool,
+        black: f32,
+        white: f32,
+        mid: f32,
+        invert: bool,
+        dark: [f32; 4],
+        light: [f32; 4],
+        amount: f32,
+    },
+    /// Portraiture-style skin smoothing (radius px, threshold 1–255, rest 0–100).
+    SkinSmooth {
+        radius: f32,
+        threshold: f32,
+        amount: f32,
+        texture: f32,
+        tolerance: f32,
+        skin_only: bool,
+    },
     /// Filter Gallery: a stack of gallery effects applied in order.
     FilterGallery {
         effects: Vec<GalleryEffect>,
@@ -613,6 +638,8 @@ impl FilterParams {
             FilterParams::HsbHsl { .. } => "HSB/HSL",
             FilterParams::DeInterlace { .. } => "De-Interlace",
             FilterParams::NtscColors => "NTSC Colors",
+            FilterParams::Dither { .. } => "Dither",
+            FilterParams::SkinSmooth { .. } => "Skin Smoothing",
             FilterParams::FilterGallery { effects } => match effects.as_slice() {
                 [one] => one.filter.name(),
                 _ => "Filter Gallery",
@@ -653,6 +680,9 @@ fn halo_ext(p: &FilterParams) -> Halo {
         FilterParams::PathBlur { paths } => r(paths.iter().map(|p| p.speed.abs()).fold(0.0, f32::max) / 2.0 + 1.0),
         FilterParams::Custom { .. } => r(2.0),
         FilterParams::DeInterlace { .. } => r(1.0),
+        FilterParams::Dither { algo, .. } if algo.diffuses() => Halo::Bounds,
+        FilterParams::Dither { scale, .. } => r((*scale).max(1) as f32),
+        FilterParams::SkinSmooth { radius, .. } => r(*radius),
         FilterParams::FilterGallery { effects } => Halo::Radius(artistic_fx::reach(effects)),
         _ => Halo::Radius(0),
     }
@@ -843,6 +873,27 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::HsbHsl { input, output } => other2::hsb_hsl(src, out, ctx, *input, *output),
         FilterParams::DeInterlace { eliminate_even, interpolate } => video::deinterlace(src, out, ctx, *eliminate_even, *interpolate),
         FilterParams::NtscColors => video::ntsc(src, out, ctx),
+        FilterParams::Dither { algo, scale, levels, tonal, black, white, mid, invert, dark, light, amount } => photo_fx::dither(
+            src,
+            out,
+            ctx,
+            &photo_fx::DitherSpec {
+                algo: *algo,
+                scale: *scale,
+                levels: *levels,
+                tonal: *tonal,
+                black: *black,
+                white: *white,
+                mid: *mid,
+                invert: *invert,
+                dark: *dark,
+                light: *light,
+                amount: *amount / 100.0,
+            },
+        ),
+        FilterParams::SkinSmooth { radius, threshold, amount, texture, tolerance, skin_only } => {
+            photo_fx::skin_smooth(src, out, ctx, *radius, *threshold, *amount, *texture, *tolerance, *skin_only)
+        }
         FilterParams::FilterGallery { effects } => artistic_fx::run(effects, src, out, ctx),
     }
 }
