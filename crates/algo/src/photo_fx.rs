@@ -1,412 +1,338 @@
-//! Photo-lab filters that replace Bryan's Photoshop plug-ins: a DitherTone-style dither (diffusion,
-//! ordered, halftone and noise screens; tonal duotone or per-channel grade) and a
-//! Portraiture-style skin smoother (edge-preserving blur limited to skin tones, texture kept).
+//! Photo-lab filters that stand in for Bryan's Photoshop plug-ins: the DitherTone-style dither
+//! (see [`crate::dither_tone`] and [`crate::dither_algos`]) and a Portraiture-style skin smoother
+//! (three detail bands smoothed by an edge-preserving blur, limited to a skin-colour mask, with
+//! the enhancement controls on top).
 
 use photocraft_color::ColorMode;
 use photocraft_geom::Rect;
 use serde::{Deserialize, Serialize};
 
+pub use crate::dither_algos::DitherAlgo;
+pub(crate) use crate::dither_tone::dither;
+pub use crate::dither_tone::{Colorspace, DitherSpec, IndexDither};
+use crate::fxutil::{rgba, set_rgba, smoothstep};
 use crate::image::Image;
-use crate::noise::hash01;
+use crate::other2::rgb_to_hsl;
 use crate::{Ctx, blur};
 
-/// Dither algorithm (DitherTone's diffusion, pattern, halftone and modulation groups).
+/// Names of the palette presets of the installed DitherTone (empty when it is not installed).
+pub fn dither_palette_presets() -> Vec<String> {
+    crate::plugin_data::data().palette_names().iter().map(|s| s.to_string()).collect()
+}
+
+/// Names of the installed DitherTone's bias palettes (empty when it is not installed).
+pub fn dither_bias_palettes() -> Vec<String> {
+    crate::plugin_data::data().bias_names().iter().map(|s| s.to_string()).collect()
+}
+
+/// Portraiture's "Portrait Size": how big the face is in the picture (scales the three detail bands).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub enum DitherAlgo {
+pub enum PortraitSize {
     #[default]
-    FloydSteinberg,
-    Atkinson,
-    Sierra,
-    Stucki,
-    Burkes,
-    Bayer2,
-    Bayer4,
-    Bayer8,
-    Halftone,
-    Noise,
+    Auto,
+    Small,
+    Medium,
+    Large,
 }
 
-impl DitherAlgo {
-    /// Parses a command parameter; unknown names fall back to Floyd-Steinberg.
+impl PortraitSize {
+    /// Parses a command parameter; unknown names mean auto.
     pub fn from_id(s: &str) -> Self {
         match s {
-            "atkinson" => Self::Atkinson,
-            "sierra" => Self::Sierra,
-            "stucki" => Self::Stucki,
-            "burkes" => Self::Burkes,
-            "bayer2" => Self::Bayer2,
-            "bayer4" => Self::Bayer4,
-            "bayer8" => Self::Bayer8,
-            "halftone" => Self::Halftone,
-            "noise" => Self::Noise,
-            _ => Self::FloydSteinberg,
-        }
-    }
-
-    /// Error-diffusion algorithms walk the whole image in order; the rest decide per pixel.
-    pub fn diffuses(self) -> bool {
-        matches!(self, Self::FloydSteinberg | Self::Atkinson | Self::Sierra | Self::Stucki | Self::Burkes)
-    }
-
-    /// `(dx, dy, weight)` taps and the divisor.
-    fn taps(self) -> (&'static [(i32, i32, f32)], f32) {
-        match self {
-            Self::Atkinson => (&[(1, 0, 1.0), (2, 0, 1.0), (-1, 1, 1.0), (0, 1, 1.0), (1, 1, 1.0), (0, 2, 1.0)], 8.0),
-            Self::Sierra => {
-                (&[(1, 0, 5.0), (2, 0, 3.0), (-2, 1, 2.0), (-1, 1, 4.0), (0, 1, 5.0), (1, 1, 4.0), (2, 1, 2.0), (-1, 2, 2.0), (0, 2, 3.0), (1, 2, 2.0)], 32.0)
-            }
-            Self::Stucki => (
-                &[
-                    (1, 0, 8.0),
-                    (2, 0, 4.0),
-                    (-2, 1, 2.0),
-                    (-1, 1, 4.0),
-                    (0, 1, 8.0),
-                    (1, 1, 4.0),
-                    (2, 1, 2.0),
-                    (-2, 2, 1.0),
-                    (-1, 2, 2.0),
-                    (0, 2, 4.0),
-                    (1, 2, 2.0),
-                    (2, 2, 1.0),
-                ],
-                42.0,
-            ),
-            Self::Burkes => (&[(1, 0, 8.0), (2, 0, 4.0), (-2, 1, 2.0), (-1, 1, 4.0), (0, 1, 8.0), (1, 1, 4.0), (2, 1, 2.0)], 32.0),
-            _ => (&[(1, 0, 7.0), (-1, 1, 3.0), (0, 1, 5.0), (1, 1, 1.0)], 16.0),
+            "small" => Self::Small,
+            "medium" => Self::Medium,
+            "large" => Self::Large,
+            _ => Self::Auto,
         }
     }
 }
 
-/// Everything the dither needs (the dialog's values, already clamped).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DitherSpec {
-    pub algo: DitherAlgo,
-    /// Dither cell size in pixels.
-    pub scale: i32,
-    /// Output levels per channel (tonal: levels of the luminance ramp).
-    pub levels: u32,
-    /// Tonal: luminance → dark..light ramp. Grade: every channel dithered on its own.
-    pub tonal: bool,
-    pub black: f32,
-    pub white: f32,
-    pub mid: f32,
-    pub invert: bool,
-    pub dark: [f32; 4],
-    pub light: [f32; 4],
-    /// 0–1 mix with the original.
-    pub amount: f32,
+/// The skin smoother's controls. The defaults are the values Bryan's Portraiture 4 last used
+/// (fine 0, medium 6, large 10, threshold 20, smoothing 100, skin colour mask on, enhancements on and all at 0).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SkinSpec {
+    /// Fine, medium and large detail smoothing, 0-100.
+    pub fine: f32,
+    pub medium: f32,
+    pub large: f32,
+    /// Smoothing threshold 0-100: how strong an edge must be to stay sharp.
+    pub threshold: f32,
+    /// Overall smoothing 0-100.
+    pub smoothing: f32,
+    pub portrait_size: PortraitSize,
+    /// Limit the work to skin colours.
+    pub mask: bool,
+    /// The mask's centre colour (0-100 each: hue around the wheel, saturation, luminance) and latitude (0-100).
+    pub mask_hue: f32,
+    pub mask_sat: f32,
+    pub mask_lum: f32,
+    pub mask_latitude: f32,
+    /// Enhancements: on / off, and whether they follow the skin mask.
+    pub enhance: bool,
+    pub use_mask: bool,
+    /// Sharpness and softness 0-100; warmth, tint, brightness and contrast -100..100.
+    pub sharpness: f32,
+    pub softness: f32,
+    pub warmth: f32,
+    pub tint: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    /// Older PhotoCraft option: share (0-100) of the original detail kept inside the mask.
+    pub texture: f32,
+    /// Older PhotoCraft option: medium-band blur radius in pixels (replaces the picture-size based radii).
+    pub radius: Option<f32>,
 }
 
-const MAX_CH: usize = 8;
-
-fn tone(v: f32, s: &DitherSpec) -> f32 {
-    let span = (s.white - s.black).max(1e-3);
-    ((v - s.black) / span).clamp(0.0, 1.0).powf(1.0 / s.mid.max(0.01))
-}
-
-/// Prepared working values of one pixel; returns how many.
-fn work(px: &[f32], cc: usize, luma: bool, s: &DitherSpec, w: &mut [f32; MAX_CH]) -> usize {
-    if luma {
-        let y = 0.2126 * px.first().copied().unwrap_or(0.0) + 0.7152 * px.get(1).copied().unwrap_or(0.0) + 0.0722 * px.get(2).copied().unwrap_or(0.0);
-        let t = tone(y, s);
-        w[0] = if s.invert { 1.0 - t } else { t };
-        1
-    } else {
-        let k = cc.min(MAX_CH);
-        for (c, slot) in w.iter_mut().enumerate().take(k) {
-            *slot = tone(px.get(c).copied().unwrap_or(0.0), s);
+impl Default for SkinSpec {
+    fn default() -> Self {
+        SkinSpec {
+            fine: 0.0,
+            medium: 6.0,
+            large: 10.0,
+            threshold: 20.0,
+            smoothing: 100.0,
+            portrait_size: PortraitSize::Auto,
+            mask: true,
+            mask_hue: 98.0,
+            mask_sat: 26.0,
+            mask_lum: 50.0,
+            mask_latitude: 86.0,
+            enhance: true,
+            use_mask: false,
+            sharpness: 0.0,
+            softness: 0.0,
+            warmth: 0.0,
+            tint: 0.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            texture: 0.0,
+            radius: None,
         }
-        k
     }
 }
 
-/// Writes the quantised working values `q` (0–1) into `dst` (colour channels only).
-fn emit(q: &[f32], luma: bool, s: &DitherSpec, dst: &mut [f32], cc: usize) {
-    if luma {
-        let t = q.first().copied().unwrap_or(0.0);
-        for (c, d) in dst.iter_mut().enumerate().take(cc) {
-            let (a, b) = (s.dark.get(c).copied().unwrap_or(0.0), s.light.get(c).copied().unwrap_or(1.0));
-            *d = a + (b - a) * t;
+impl SkinSpec {
+    /// Blur radii of the fine, medium and large detail bands for a picture of this size.
+    pub fn radii(&self, bounds: Rect) -> [i32; 3] {
+        if let Some(r) = self.radius {
+            let m = r.clamp(1.0, 40.0);
+            return [(m / 3.0).round().max(1.0) as i32, m.round() as i32, (m * 2.5).round().min(60.0) as i32];
         }
-    } else {
-        for (d, v) in dst.iter_mut().zip(q).take(cc) {
-            *d = *v;
-        }
+        let size = ((bounds.width().max(1) as f32) * (bounds.height().max(1) as f32)).sqrt();
+        let face = match self.portrait_size {
+            PortraitSize::Small => 0.6,
+            PortraitSize::Medium | PortraitSize::Auto => 1.0,
+            PortraitSize::Large => 1.6,
+        };
+        let k = (size / 1500.0).clamp(0.5, 6.0) * face;
+        [(k).round().max(1.0) as i32, (3.0 * k).round().max(2.0) as i32, (8.0 * k).round().max(4.0) as i32]
     }
 }
 
-fn bayer(n: u32, x: i32, y: i32) -> f32 {
-    let (x, y) = (x.rem_euclid(n as i32) as u32, y.rem_euclid(n as i32) as u32);
-    let mut v = 0u32;
-    for i in 0..n.trailing_zeros() {
-        let (xb, yb) = ((x >> i) & 1, (y >> i) & 1);
-        v = (v << 2) | (((xb ^ yb) << 1) | yb);
-    }
-    (v as f32 + 0.5) / (n * n) as f32
-}
-
-fn threshold(algo: DitherAlgo, x: i32, y: i32, cx: i32, cy: i32, scale: i32) -> f32 {
-    match algo {
-        DitherAlgo::Bayer2 => bayer(2, cx, cy),
-        DitherAlgo::Bayer4 => bayer(4, cx, cy),
-        DitherAlgo::Bayer8 => bayer(8, cx, cy),
-        DitherAlgo::Halftone => {
-            // 45° dot screen; the dot pitch is four dither cells.
-            let p = (scale.max(1) * 4) as f32;
-            let (u, v) = ((x as f32 + y as f32) * std::f32::consts::FRAC_1_SQRT_2 / p, (x as f32 - y as f32) * std::f32::consts::FRAC_1_SQRT_2 / p);
-            0.5 + 0.25 * ((std::f32::consts::TAU * u).cos() + (std::f32::consts::TAU * v).cos())
-        }
-        _ => hash01(cx, cy, 0, 7),
-    }
-}
-
-fn quantise(v: f32, levels: u32, thr: f32) -> f32 {
-    let top = (levels.max(2) - 1) as f32;
-    let f = v.clamp(0.0, 1.0) * top;
-    let lo = f.floor();
-    ((lo + if f - lo > thr { 1.0 } else { 0.0 }).min(top)) / top
-}
-
-/// The dither itself. Error diffusion needs the whole reference area in `src`
-/// (its halo is `Halo::Bounds`); the other algorithms only read one cell.
-pub(crate) fn dither(src: &Image, out: Rect, ctx: &Ctx, s: &DitherSpec) -> Vec<f32> {
-    let n = src.ch;
-    if n == 0 || n > MAX_CH {
-        return src.crop(out);
-    }
-    let cc = if ctx.alpha { n - 1 } else { n };
-    let luma = s.tonal && ctx.mode == ColorMode::Rgb && cc >= 3;
-    let sc = s.scale.max(1);
-    let levels = s.levels.clamp(2, 256);
-    let mut res = src.crop(out);
-    let w = out.width() as usize;
-    let mix = |px: &mut [f32], q: &[f32]| {
-        let mut d = [0.0f32; MAX_CH];
-        emit(q, luma, s, &mut d, cc);
-        for (p, v) in px.iter_mut().zip(d).take(cc) {
-            *p += (v - *p) * s.amount;
-        }
+/// How skin-like an RGB colour (0-1) is, 0-1, for the mask of a spec: an HSL box around the mask's
+/// centre colour, wide with a high latitude, with a soft edge.
+pub(crate) fn skin_mask(rgb: [f32; 3], s: &SkinSpec) -> f32 {
+    let [h, sat, l] = rgb_to_hsl([rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0)]);
+    let lat = (s.mask_latitude / 100.0).clamp(0.0, 1.0);
+    let dh = {
+        let d = (h - s.mask_hue / 100.0).rem_euclid(1.0);
+        d.min(1.0 - d)
     };
-    if !s.algo.diffuses() {
-        for (i, px) in res.chunks_exact_mut(n).enumerate() {
-            if ctx.alpha && px[n - 1] <= 0.0 {
-                continue;
-            }
-            let (x, y) = (out.x0 + (i % w) as i32, out.y0 + (i / w) as i32);
-            let (cx, cy) = (x.div_euclid(sc), y.div_euclid(sc));
-            let halftone = s.algo == DitherAlgo::Halftone;
-            let (sx, sy) = if halftone || sc == 1 { (x, y) } else { (cx * sc + sc / 2, cy * sc + sc / 2) };
-            let (sx, sy) = (sx.clamp(src.rect.x0, src.rect.x1 - 1), sy.clamp(src.rect.y0, src.rect.y1 - 1));
-            let mut v = [0.0f32; MAX_CH];
-            let wn = work(src.px(sx, sy), cc, luma, s, &mut v);
-            let thr = threshold(s.algo, x, y, cx, cy, sc);
-            let mut q = [0.0f32; MAX_CH];
-            for (slot, val) in q.iter_mut().zip(v).take(wn) {
-                *slot = quantise(val, levels, thr);
-            }
-            mix(px, &q[..wn]);
-        }
-        return res;
-    }
-
-    let area = ctx.bounds.intersect(&src.rect);
-    if area.is_empty() {
-        return res;
-    }
-    let (gw, gh) = ((area.width() as usize).div_ceil(sc as usize), (area.height() as usize).div_ceil(sc as usize));
-    let wn = if luma { 1 } else { cc.min(MAX_CH) };
-    let top = (levels - 1) as f32;
-    let (taps, div) = s.algo.taps();
-    let mut idx = vec![0u8; gw.saturating_mul(gh).saturating_mul(wn)];
-    let stride = (gw + 4) * wn;
-    let mut err = vec![vec![0.0f32; stride]; 3];
-    for gy in 0..gh {
-        for gx in 0..gw {
-            // Cell average, so a coarse dither follows the picture instead of one sample of it.
-            let (x0, y0) = (area.x0 + (gx as i32) * sc, area.y0 + (gy as i32) * sc);
-            let (x1, y1) = ((x0 + sc).min(area.x1), (y0 + sc).min(area.y1));
-            let mut acc = [0.0f32; MAX_CH];
-            let mut cnt = 0.0f32;
-            for yy in y0..y1 {
-                for xx in x0..x1 {
-                    let mut v = [0.0f32; MAX_CH];
-                    work(src.px(xx, yy), cc, luma, s, &mut v);
-                    for (a, x) in acc.iter_mut().zip(v).take(wn) {
-                        *a += x;
-                    }
-                    cnt += 1.0;
-                }
-            }
-            for (c, total) in acc.iter().enumerate().take(wn) {
-                let want = total / cnt.max(1.0) + err.get(gy % 3).and_then(|r| r.get((gx + 2) * wn + c)).copied().unwrap_or(0.0);
-                let q = (want.clamp(0.0, 1.0) * top).round();
-                if let Some(slot) = idx.get_mut((gy * gw + gx) * wn + c) {
-                    *slot = q as u8;
-                }
-                let e = (want - q / top).clamp(-1.0, 1.0);
-                for &(dx, dy, wt) in taps {
-                    if let Some(cell) = err.get_mut((gy + dy as usize) % 3).and_then(|r| r.get_mut(((gx as i32 + dx + 2) as usize) * wn + c)) {
-                        *cell += e * wt / div;
-                    }
-                }
-            }
-        }
-        if let Some(r) = err.get_mut(gy % 3) {
-            r.fill(0.0);
-        }
-    }
-    for (i, px) in res.chunks_exact_mut(n).enumerate() {
-        let (x, y) = (out.x0 + (i % w) as i32, out.y0 + (i / w) as i32);
-        if !area.contains(x, y) || (ctx.alpha && px[n - 1] <= 0.0) {
-            continue;
-        }
-        let (gx, gy) = (((x - area.x0) / sc) as usize, ((y - area.y0) / sc) as usize);
-        let mut q = [0.0f32; MAX_CH];
-        for (c, slot) in q.iter_mut().enumerate().take(wn) {
-            *slot = idx.get((gy * gw + gx) * wn + c).copied().unwrap_or(0) as f32 / top;
-        }
-        mix(px, &q[..wn]);
-    }
-    res
+    // A near-grey pixel has no hue to speak of: it passes the hue test.
+    let hue_term = if sat < 0.03 { 0.0 } else { dh / ((20.0 + 100.0 * lat) / 360.0) };
+    let sat_term = (sat - s.mask_sat / 100.0).abs() / (0.15 + 0.6 * lat);
+    let lum_term = (l - s.mask_lum / 100.0).abs() / (0.2 + 0.6 * lat);
+    let d = hue_term.max(sat_term).max(lum_term);
+    (1.0 - smoothstep(0.7, 1.0, d)) * smoothstep(0.04, 0.12, l)
 }
 
-/// How skin-like an RGB colour (0–1) is, 0–1. `tolerance` 0–100 widens the soft edge.
-pub(crate) fn skin_mask(r: f32, g: f32, b: f32, tolerance: f32) -> f32 {
-    let (r, g, b) = (r * 255.0, g * 255.0, b * 255.0);
-    let y = 0.299 * r + 0.587 * g + 0.114 * b;
-    let cb = 128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b;
-    let cr = 128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b;
-    let d = (77.0 - cb).max(cb - 127.0).max(133.0 - cr).max(cr - 173.0).max(0.0);
-    let feather = 2.0 + tolerance.clamp(0.0, 100.0) * 0.3;
-    let t = (d / feather).clamp(0.0, 1.0);
-    let edge = 1.0 - t * t * (3.0 - 2.0 * t);
-    let l = ((y - 20.0) / 30.0).clamp(0.0, 1.0);
-    edge * l * l * (3.0 - 2.0 * l)
+/// Removal share of a detail band for a slider value (0-100): gentle at the low end.
+fn band_removal(v: f32) -> f32 {
+    (v / 100.0).clamp(0.0, 1.0).powf(0.75)
 }
 
-/// Skin smoothing: an edge-preserving blur blended in by a soft skin-tone mask. `texture`
-/// (0–100) keeps that share of the fine detail, `amount` (0–100) is how far the smoothing goes.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn skin_smooth(
-    src: &Image,
-    out: Rect,
-    ctx: &Ctx,
-    radius: f32,
-    threshold: f32,
-    amount: f32,
-    texture: f32,
-    tolerance: f32,
-    skin_only: bool,
-) -> Vec<f32> {
+/// An edge-preserving blur of a whole picture over `rect` (needs `img` to cover `rect` grown by `r`).
+/// A wide radius is run on a copy shrunk by whole blocks (so the window stays about 7 px across) and
+/// read back bilinearly: the blur is smooth anyway, and the cost stays flat as the picture grows.
+fn stage(img: &Image, rect: Rect, ctx: &Ctx, r: i32, thr: f32) -> Image {
+    const DIRECT: i32 = 3;
+    if r <= DIRECT {
+        return Image { rect, ch: img.ch, data: blur::surface(img, rect, ctx, r as f32, thr) };
+    }
+    let f = (r + DIRECT - 1) / DIRECT;
+    let (n, fw, fh) = (img.ch, img.rect.width() as usize, img.rect.height() as usize);
+    let (sw, sh) = (fw.div_ceil(f as usize), fh.div_ceil(f as usize));
+    let mut small = Image::new(Rect { x0: 0, y0: 0, x1: sw as i32, y1: sh as i32 }, n);
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let (x0, y0) = (sx * f as usize, sy * f as usize);
+            let (x1, y1) = ((x0 + f as usize).min(fw), (y0 + f as usize).min(fh));
+            let cnt = ((x1 - x0) * (y1 - y0)) as f32;
+            for c in 0..n {
+                let mut acc = 0.0;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        acc += img.data[(y * fw + x) * n + c];
+                    }
+                }
+                small.data[(sy * sw + sx) * n + c] = acc / cnt;
+            }
+        }
+    }
+    let blurred = blur::surface(&small, small.rect, ctx, (r as f32 / f as f32).round(), thr);
+    // Joint bilateral read-back: each of the four nearest samples counts by how close its unblurred
+    // colour is to this pixel's own, so strong edges stay sharp in the wide bands.
+    let cc = if ctx.alpha { n.saturating_sub(1) } else { n };
+    let tt = (thr.max(1.0) / 255.0) * 2.5;
+    let idx = |x: i32, y: i32| ((y.clamp(0, sh as i32 - 1) as usize) * sw + x.clamp(0, sw as i32 - 1) as usize) * n;
+    let mut out = Image::new(rect, n);
+    let ow = rect.width() as usize;
+    for y in rect.y0..rect.y1 {
+        let gy = (y - img.rect.y0) as f32 / f as f32 - 0.5 + 0.5 / f as f32;
+        let (iy, ty) = (gy.floor() as i32, gy - gy.floor());
+        for x in rect.x0..rect.x1 {
+            let gx = (x - img.rect.x0) as f32 / f as f32 - 0.5 + 0.5 / f as f32;
+            let (ix, tx) = (gx.floor() as i32, gx - gx.floor());
+            let o = ((y - rect.y0) as usize * ow + (x - rect.x0) as usize) * n;
+            let own = img.px(x, y);
+            let (mut acc, mut wsum) = ([0.0f32; 5], 0.0f32);
+            for (dx, dy, bw) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
+                let i = idx(ix + dx, iy + dy);
+                let diff = (0..cc).map(|c| (own[c] - small.data[i + c]).abs()).fold(0.0f32, f32::max);
+                let w = bw * (1.0 - diff / tt).max(0.0) + bw * 1e-4;
+                for (c, a) in acc.iter_mut().enumerate().take(n) {
+                    *a += blurred[i + c] * w;
+                }
+                wsum += w;
+            }
+            for (c, a) in acc.iter().enumerate().take(n) {
+                out.data[o + c] = a / wsum.max(1e-9);
+            }
+        }
+    }
+    out
+}
+
+/// Skin smoothing: three frequency bands (fine / medium / large detail, by repeated
+/// edge-preserving blurs) each kept in part, blended in through the skin mask; then the enhancements.
+pub(crate) fn skin_smooth(src: &Image, out: Rect, ctx: &Ctx, s: &SkinSpec) -> Vec<f32> {
     let n = src.ch;
     let cc = if ctx.alpha { n.saturating_sub(1) } else { n };
-    let low = blur::surface(src, out, ctx, radius, threshold);
-    let (a, keep) = ((amount / 100.0).clamp(0.0, 1.0), (texture / 100.0).clamp(0.0, 1.0));
-    let rgb = ctx.mode == ColorMode::Rgb && cc >= 3;
     let mut res = src.crop(out);
-    if n == 0 || low.len() != res.len() {
+    if n == 0 || out.is_empty() {
         return res;
     }
-    for (px, lw) in res.chunks_exact_mut(n).zip(low.chunks_exact(n)) {
+    let [r1, r2, r3] = s.radii(ctx.bounds);
+    let thr = 2.0 + s.threshold.clamp(0.0, 100.0) * 0.6;
+    let strength = (s.smoothing / 100.0).clamp(0.0, 1.0);
+    let rem = [band_removal(s.fine), band_removal(s.medium), band_removal(s.large)];
+    let smoothing_on = strength > 0.0 && rem.iter().any(|r| *r > 0.0);
+    // Beyond the reference area there is nothing to read.
+    let rect1 = out.inflate(r2 + r3).intersect(&src.rect);
+    let rect2 = out.inflate(r3).intersect(&rect1);
+    // b1 = src blurred r1 (over rect1), b2 = b1 blurred r2 (over rect2), b3 = b2 blurred r3 (over out).
+    let (b1, b2, b3) = if smoothing_on || s.enhance {
+        let b1 = stage(src, rect1, ctx, r1, thr);
+        let b2 = stage(&b1, rect2, ctx, r2, thr);
+        let b3 = stage(&b2, out, ctx, r3, thr);
+        (Some(b1), Some(b2), Some(b3))
+    } else {
+        (None, None, None)
+    };
+    let rgb = ctx.mode == ColorMode::Rgb && cc >= 3;
+    let keep = (s.texture / 100.0).clamp(0.0, 1.0);
+    let w = out.width() as usize;
+    let enhancing = s.enhance && (s.sharpness != 0.0 || s.softness != 0.0 || s.warmth != 0.0 || s.tint != 0.0 || s.brightness != 0.0 || s.contrast != 0.0);
+    for (i, px) in res.chunks_exact_mut(n).enumerate() {
         if ctx.alpha && px[n - 1] <= 0.0 {
             continue;
         }
-        let m = if skin_only && rgb { skin_mask(lw[0], lw[1], lw[2], tolerance) } else { 1.0 } * a;
-        if m <= 0.0 {
-            continue;
+        let (x, y) = (out.x0 + (i % w) as i32, out.y0 + (i / w) as i32);
+        let orig: Vec<f32> = px[..cc].to_vec();
+        let (mut mask, mut enh_w) = (1.0f32, 1.0f32);
+        if s.mask || (enhancing && s.use_mask) {
+            let c = if let Some(b) = &b1 {
+                let p = b.px(x, y);
+                if rgb {
+                    [p[0], p[1], p[2]]
+                } else {
+                    let c = rgba(ctx, p);
+                    [c[0], c[1], c[2]]
+                }
+            } else {
+                let c = rgba(ctx, px);
+                [c[0], c[1], c[2]]
+            };
+            let m = skin_mask(c, s);
+            if s.mask {
+                mask = m;
+            }
+            if s.use_mask {
+                enh_w = m;
+            }
         }
-        for c in 0..cc {
-            let (o, l) = (px[c], lw[c]);
-            px[c] = o + (l + (o - l) * keep - o) * m;
+        if smoothing_on && let (Some(b1), Some(b2), Some(b3)) = (&b1, &b2, &b3) {
+            let (p1, p2, p3) = (b1.px(x, y), b2.px(x, y), b3.px(x, y));
+            let m = mask * strength;
+            for c in 0..cc {
+                let (d1, d2, d3) = (orig[c] - p1[c], p1[c] - p2[c], p2[c] - p3[c]);
+                let smooth = p3[c] + (1.0 - rem[0]) * d1 + (1.0 - rem[1]) * d2 + (1.0 - rem[2]) * d3;
+                let smooth = smooth + keep * (orig[c] - smooth);
+                px[c] = orig[c] + (smooth - orig[c]) * m;
+            }
+        }
+        if enhancing && enh_w > 0.0 {
+            enhance(px, ctx, s, enh_w, b1.as_ref().map(|b| b.px(x, y)), b2.as_ref().map(|b| b.px(x, y)), &orig);
         }
     }
     res
+}
+
+/// Sharpness, softness, warmth, tint, brightness and contrast on one pixel, weighted by `wt`.
+fn enhance(px: &mut [f32], ctx: &Ctx, s: &SkinSpec, wt: f32, blur1: Option<&[f32]>, blur2: Option<&[f32]>, orig: &[f32]) {
+    let mut c = rgba(ctx, px);
+    let before = [c[0], c[1], c[2]];
+    let cc = orig.len().min(3);
+    // Sharpness adds back the fine detail; softness pulls toward the medium blur.
+    if let (Some(p1), true) = (blur1, s.sharpness != 0.0) {
+        let k = s.sharpness / 100.0 * 1.5;
+        for (v, (o, b)) in c.iter_mut().zip(orig.iter().zip(p1)).take(cc) {
+            *v += k * (o - b);
+        }
+    }
+    if let (Some(p2), true) = (blur2, s.softness != 0.0) {
+        let k = (s.softness / 100.0 * 0.6).clamp(0.0, 1.0);
+        for (v, b) in c.iter_mut().zip(p2).take(cc) {
+            *v += (b - *v) * k;
+        }
+    }
+    let warm = s.warmth / 100.0 * 0.12;
+    c[0] *= 1.0 + warm;
+    c[2] *= 1.0 - warm;
+    c[1] *= 1.0 - s.tint / 100.0 * 0.08;
+    for v in c.iter_mut().take(3) {
+        let b = s.brightness / 100.0 * 0.25 * 4.0 * v.clamp(0.0, 1.0) * (1.0 - v.clamp(0.0, 1.0));
+        *v = (*v + b - 0.5) * (1.0 + s.contrast / 100.0 * 0.6) + 0.5;
+        *v = v.clamp(0.0, 1.0);
+    }
+    for k in 0..3 {
+        c[k] = before[k] + (c[k] - before[k]) * wt;
+    }
+    set_rgba(ctx, px, c);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::hash01;
 
     fn ctx(r: Rect) -> Ctx {
         Ctx { bounds: r, mode: ColorMode::Rgb, alpha: false }
     }
 
-    fn flat(r: Rect, v: [f32; 3]) -> Image {
-        let mut img = Image::new(r, 3);
-        for px in img.data.as_chunks_mut::<3>().0 {
-            *px = v;
-        }
-        img
-    }
-
-    fn spec(algo: DitherAlgo, tonal: bool) -> DitherSpec {
-        DitherSpec {
-            algo,
-            scale: 1,
-            levels: 2,
-            tonal,
-            black: 0.0,
-            white: 1.0,
-            mid: 1.0,
-            invert: false,
-            dark: [0.0, 0.0, 0.0, 1.0],
-            light: [1.0, 1.0, 1.0, 1.0],
-            amount: 1.0,
-        }
-    }
-
-    #[test]
-    fn every_algorithm_keeps_the_mean_and_uses_only_two_values() {
-        let r = Rect::new(0, 0, 64, 64);
-        let src = flat(r, [0.3, 0.3, 0.3]);
-        for algo in [
-            DitherAlgo::FloydSteinberg,
-            DitherAlgo::Atkinson,
-            DitherAlgo::Sierra,
-            DitherAlgo::Stucki,
-            DitherAlgo::Burkes,
-            DitherAlgo::Bayer2,
-            DitherAlgo::Bayer4,
-            DitherAlgo::Bayer8,
-            DitherAlgo::Noise,
-        ] {
-            let o = dither(&src, r, &ctx(r), &spec(algo, true));
-            assert!(o.iter().all(|v| *v == 0.0 || *v == 1.0), "{algo:?}");
-            let mean = o.iter().sum::<f32>() / o.len() as f32;
-            // Atkinson drops a quarter of the error on purpose, so it lands lighter or darker.
-            // A 2×2 screen only has five grey steps.
-            let tol = if matches!(algo, DitherAlgo::Atkinson | DitherAlgo::Bayer2) { 0.12 } else { 0.05 };
-            assert!((mean - 0.3).abs() < tol, "{algo:?} mean {mean}");
-        }
-    }
-
-    #[test]
-    fn grade_mode_and_coarse_cells_and_tiles_agree() {
-        let r = Rect::new(0, 0, 40, 40);
-        let src = flat(r, [0.2, 0.5, 0.8]);
-        let mut s = spec(DitherAlgo::Burkes, false);
-        s.levels = 4;
-        s.scale = 4;
-        let whole = dither(&src, r, &ctx(r), &s);
-        assert!(whole.as_chunks::<3>().0.iter().all(|p| p.iter().all(|v| (v * 3.0 - (v * 3.0).round()).abs() < 1e-4)));
-        let mut o = spec(DitherAlgo::Bayer4, false);
-        o.levels = 4;
-        let part = Rect::new(8, 8, 20, 20);
-        let full = dither(&src, r, &ctx(r), &o);
-        let tile = dither(&src, part, &ctx(r), &o);
-        for y in 8..20usize {
-            for x in 8..20usize {
-                let a = &full[(y * 40 + x) * 3..(y * 40 + x) * 3 + 3];
-                let b = &tile[((y - 8) * 12 + (x - 8)) * 3..((y - 8) * 12 + (x - 8)) * 3 + 3];
-                assert_eq!(a, b);
-            }
-        }
-    }
-
-    #[test]
-    fn skin_smoothing_calms_skin_and_leaves_other_colours() {
+    fn skin_and_blue() -> (Rect, Image) {
         let r = Rect::new(0, 0, 48, 24);
         let mut img = Image::new(r, 3);
         for y in 0..24 {
@@ -419,13 +345,104 @@ mod tests {
                 }
             }
         }
-        let var = |d: &[f32], x0: usize, x1: usize| {
-            let v: Vec<f32> = (6..18usize).flat_map(|y| (x0..x1).map(move |x| (y * 48 + x) * 3)).map(|i| d[i]).collect();
-            let m = v.iter().sum::<f32>() / v.len() as f32;
-            v.iter().map(|a| (a - m) * (a - m)).sum::<f32>() / v.len() as f32
-        };
-        let o = skin_smooth(&img, r, &ctx(r), 4.0, 20.0, 100.0, 0.0, 30.0, true);
+        (r, img)
+    }
+
+    fn var(d: &[f32], x0: usize, x1: usize) -> f32 {
+        let v: Vec<f32> = (6..18usize).flat_map(|y| (x0..x1).map(move |x| (y * 48 + x) * 3)).map(|i| d[i]).collect();
+        let m = v.iter().sum::<f32>() / v.len() as f32;
+        v.iter().map(|a| (a - m) * (a - m)).sum::<f32>() / v.len() as f32
+    }
+
+    fn strong() -> SkinSpec {
+        SkinSpec { fine: 100.0, medium: 100.0, large: 100.0, radius: Some(4.0), ..SkinSpec::default() }
+    }
+
+    #[test]
+    fn defaults_are_the_last_used_portraiture_values() {
+        let s = SkinSpec::default();
+        assert_eq!((s.fine, s.medium, s.large, s.threshold, s.smoothing), (0.0, 6.0, 10.0, 20.0, 100.0));
+        assert_eq!((s.mask_hue, s.mask_sat, s.mask_lum, s.mask_latitude), (98.0, 26.0, 50.0, 86.0));
+        assert!(s.mask && s.enhance && !s.use_mask);
+    }
+
+    #[test]
+    fn skin_smoothing_calms_skin_and_leaves_other_colours() {
+        let (r, img) = skin_and_blue();
+        let o = skin_smooth(&img, r, &ctx(r), &strong());
         assert!(var(&o, 6, 18) < var(&img.data, 6, 18) * 0.5, "skin not smoothed");
         assert!((var(&o, 30, 42) - var(&img.data, 30, 42)).abs() < 1e-6, "blue patch changed");
+    }
+
+    #[test]
+    fn each_band_slider_and_the_smoothing_strength_matter() {
+        let (r, img) = skin_and_blue();
+        let none = SkinSpec { fine: 0.0, medium: 0.0, large: 0.0, ..strong() };
+        assert_eq!(skin_smooth(&img, r, &ctx(r), &none), img.data, "all bands at 0 do nothing");
+        let v = |s: &SkinSpec| var(&skin_smooth(&img, r, &ctx(r), s), 6, 18);
+        let only_fine = SkinSpec { medium: 0.0, large: 0.0, ..strong() };
+        let only_large = SkinSpec { fine: 0.0, medium: 0.0, ..strong() };
+        assert!(v(&only_fine) < var(&img.data, 6, 18), "fine band");
+        assert!(v(&only_large) < var(&img.data, 6, 18), "large band");
+        let half = SkinSpec { smoothing: 50.0, ..strong() };
+        assert!(v(&half) > v(&strong()) && v(&half) < var(&img.data, 6, 18), "smoothing strength");
+        let keep = SkinSpec { texture: 100.0, ..strong() };
+        assert!((v(&keep) - var(&img.data, 6, 18)).abs() < 1e-5, "texture 100 keeps everything");
+    }
+
+    #[test]
+    fn threshold_keeps_strong_edges() {
+        let r = Rect::new(0, 0, 40, 20);
+        let mut img = Image::new(r, 3);
+        for y in 0..20usize {
+            for x in 0..40usize {
+                let v = if x < 20 { [0.85, 0.62, 0.52] } else { [0.5, 0.35, 0.28] };
+                img.data[(y * 40 + x) * 3..(y * 40 + x) * 3 + 3].copy_from_slice(&v);
+            }
+        }
+        let edge = |t: f32| {
+            let o = skin_smooth(&img, r, &ctx(r), &SkinSpec { threshold: t, ..strong() });
+            (o[(10 * 40 + 19) * 3] - o[(10 * 40 + 20) * 3]).abs()
+        };
+        assert!(edge(0.0) > edge(100.0) - 1e-6, "a low threshold keeps the edge at least as hard: {} {}", edge(0.0), edge(100.0));
+        assert!(edge(0.0) > 0.2);
+    }
+
+    #[test]
+    fn mask_controls_move_the_mask() {
+        let skin = [0.85, 0.62, 0.52];
+        let s = SkinSpec::default();
+        assert!(skin_mask(skin, &s) > 0.9);
+        assert!(skin_mask([0.1, 0.3, 0.8], &s) < 0.05);
+        let narrow = SkinSpec { mask_latitude: 5.0, mask_hue: 50.0, ..SkinSpec::default() };
+        assert!(skin_mask(skin, &narrow) < 0.1, "a mask centred on cyan with little latitude drops skin");
+        let (r, img) = skin_and_blue();
+        let off = SkinSpec { mask: false, ..strong() };
+        let o = skin_smooth(&img, r, &ctx(r), &off);
+        assert!(var(&o, 30, 42) < var(&img.data, 30, 42) * 0.7, "without the mask the blue is smoothed too");
+    }
+
+    #[test]
+    fn enhancements_warmth_brightness_contrast_sharpness_softness() {
+        let (r, img) = skin_and_blue();
+        let base = SkinSpec { fine: 0.0, medium: 0.0, large: 0.0, ..SkinSpec::default() };
+        let at = |d: &[f32], x: usize, c: usize| d[(12 * 48 + x) * 3 + c];
+        let warm = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 100.0, ..base.clone() });
+        assert!(at(&warm, 10, 0) > at(&img.data, 10, 0) && at(&warm, 10, 2) < at(&img.data, 10, 2));
+        let bright = skin_smooth(&img, r, &ctx(r), &SkinSpec { brightness: 100.0, ..base.clone() });
+        assert!(at(&bright, 10, 1) > at(&img.data, 10, 1));
+        let tint = skin_smooth(&img, r, &ctx(r), &SkinSpec { tint: 100.0, ..base.clone() });
+        assert!(at(&tint, 10, 1) < at(&img.data, 10, 1));
+        let contrast = skin_smooth(&img, r, &ctx(r), &SkinSpec { contrast: 100.0, ..base.clone() });
+        assert!(at(&contrast, 10, 0) > at(&img.data, 10, 0), "bright channels get brighter");
+        let sharp = skin_smooth(&img, r, &ctx(r), &SkinSpec { sharpness: 100.0, ..base.clone() });
+        assert!(var(&sharp, 6, 18) > var(&img.data, 6, 18));
+        let soft = skin_smooth(&img, r, &ctx(r), &SkinSpec { softness: 100.0, ..base.clone() });
+        assert!(var(&soft, 6, 18) < var(&img.data, 6, 18));
+        let off = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 100.0, enhance: false, ..base.clone() });
+        assert_eq!(off, img.data, "enhancements off");
+        let masked = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 100.0, use_mask: true, ..base });
+        assert!(at(&masked, 10, 0) > at(&img.data, 10, 0), "skin warmed");
+        assert!((at(&masked, 40, 0) - at(&img.data, 40, 0)).abs() < 1e-6, "blue untouched with the skin mask");
     }
 }

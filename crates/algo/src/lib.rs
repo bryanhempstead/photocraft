@@ -27,6 +27,8 @@ pub mod content_aware;
 mod denoise;
 mod distort;
 mod distort2;
+mod dither_algos;
+mod dither_tone;
 pub mod erase;
 pub mod exif;
 pub mod features;
@@ -50,6 +52,7 @@ pub mod perspective;
 mod photo_fx;
 mod photo_util;
 mod pixelate;
+mod plugin_data;
 pub mod poisson;
 pub mod puppet;
 pub mod pyramid;
@@ -80,7 +83,7 @@ pub mod wideangle;
 pub use artistic::{GALLERY_CATEGORIES, GalleryEffect, GalleryFilter, GalleryParam, GalleryParamKind};
 pub use image::{Edge, Image};
 pub use params_ext::*;
-pub use photo_fx::DitherAlgo;
+pub use photo_fx::{Colorspace, DitherAlgo, DitherSpec, IndexDither, PortraitSize, SkinSpec, dither_bias_palettes, dither_palette_presets};
 
 mod params_ext;
 
@@ -512,29 +515,10 @@ pub enum FilterParams {
         interpolate: bool,
     },
     NtscColors,
-    /// DitherTone-style dither. Levels/black/white/mid in 0–1, `scale` in pixels, `amount` 0–100.
-    Dither {
-        algo: DitherAlgo,
-        scale: i32,
-        levels: u32,
-        tonal: bool,
-        black: f32,
-        white: f32,
-        mid: f32,
-        invert: bool,
-        dark: [f32; 4],
-        light: [f32; 4],
-        amount: f32,
-    },
-    /// Portraiture-style skin smoothing (radius px, threshold 1–255, rest 0–100).
-    SkinSmooth {
-        radius: f32,
-        threshold: f32,
-        amount: f32,
-        texture: f32,
-        tolerance: f32,
-        skin_only: bool,
-    },
+    /// DitherTone-style dither (the whole panel: algorithm, scale, dpi, tonal bands or grade, levels, sharpen, noise, blur ...).
+    Dither(Box<DitherSpec>),
+    /// Portraiture-style skin smoothing (three detail bands, skin mask, enhancements).
+    SkinSmooth(Box<SkinSpec>),
     /// Filter Gallery: a stack of gallery effects applied in order.
     FilterGallery {
         effects: Vec<GalleryEffect>,
@@ -569,6 +553,12 @@ impl FilterParams {
             | FilterParams::PolarCoordinates { .. } => Halo::Bounds,
             other => halo_ext(other),
         }
+    }
+
+    /// Filters whose result for a tile depends on the whole reference area and costs a full pass:
+    /// they run as one tile instead of recomputing the area for every tile.
+    pub fn whole_area(&self) -> bool {
+        matches!(self, FilterParams::Dither(_) | FilterParams::SkinSmooth(_))
     }
 
     /// Whether the filter moves pixels around the reference bounds (its
@@ -638,8 +628,8 @@ impl FilterParams {
             FilterParams::HsbHsl { .. } => "HSB/HSL",
             FilterParams::DeInterlace { .. } => "De-Interlace",
             FilterParams::NtscColors => "NTSC Colors",
-            FilterParams::Dither { .. } => "Dither",
-            FilterParams::SkinSmooth { .. } => "Skin Smoothing",
+            FilterParams::Dither(_) => "Dither",
+            FilterParams::SkinSmooth(_) => "Skin Smoothing",
             FilterParams::FilterGallery { effects } => match effects.as_slice() {
                 [one] => one.filter.name(),
                 _ => "Filter Gallery",
@@ -680,9 +670,8 @@ fn halo_ext(p: &FilterParams) -> Halo {
         FilterParams::PathBlur { paths } => r(paths.iter().map(|p| p.speed.abs()).fold(0.0, f32::max) / 2.0 + 1.0),
         FilterParams::Custom { .. } => r(2.0),
         FilterParams::DeInterlace { .. } => r(1.0),
-        FilterParams::Dither { algo, .. } if algo.diffuses() => Halo::Bounds,
-        FilterParams::Dither { scale, .. } => r((*scale).max(1) as f32),
-        FilterParams::SkinSmooth { radius, .. } => r(*radius),
+        // Both read the whole reference area and run it in one pass (see `whole_area`).
+        FilterParams::Dither(_) | FilterParams::SkinSmooth(_) => Halo::Bounds,
         FilterParams::FilterGallery { effects } => Halo::Radius(artistic_fx::reach(effects)),
         _ => Halo::Radius(0),
     }
@@ -873,27 +862,8 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::HsbHsl { input, output } => other2::hsb_hsl(src, out, ctx, *input, *output),
         FilterParams::DeInterlace { eliminate_even, interpolate } => video::deinterlace(src, out, ctx, *eliminate_even, *interpolate),
         FilterParams::NtscColors => video::ntsc(src, out, ctx),
-        FilterParams::Dither { algo, scale, levels, tonal, black, white, mid, invert, dark, light, amount } => photo_fx::dither(
-            src,
-            out,
-            ctx,
-            &photo_fx::DitherSpec {
-                algo: *algo,
-                scale: *scale,
-                levels: *levels,
-                tonal: *tonal,
-                black: *black,
-                white: *white,
-                mid: *mid,
-                invert: *invert,
-                dark: *dark,
-                light: *light,
-                amount: *amount / 100.0,
-            },
-        ),
-        FilterParams::SkinSmooth { radius, threshold, amount, texture, tolerance, skin_only } => {
-            photo_fx::skin_smooth(src, out, ctx, *radius, *threshold, *amount, *texture, *tolerance, *skin_only)
-        }
+        FilterParams::Dither(spec) => photo_fx::dither(src, out, ctx, spec),
+        FilterParams::SkinSmooth(spec) => photo_fx::skin_smooth(src, out, ctx, spec),
         FilterParams::FilterGallery { effects } => artistic_fx::run(effects, src, out, ctx),
     }
 }
@@ -989,6 +959,7 @@ pub fn apply_tiled_with(
     if area.is_empty() {
         return Some(out);
     }
+    let tile = if params.whole_area() { area.width().max(area.height()).max(1) as i32 } else { tile };
     if let Some(boxes) = blur::box_widths(params) {
         return apply_box_blur(out, surface, area, extent, selection, &boxes, ctl);
     }

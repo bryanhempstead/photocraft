@@ -49,6 +49,126 @@ fn colour(p: &Value, k: &str, d: [f32; 4]) -> [f32; 4] {
         _ => d,
     }
 }
+/// A colour (`[r, g, b]` 0-1 or `#rrggbb`) from a JSON value.
+fn colour_value(v: &Value) -> Option<[f32; 3]> {
+    let c = colour(&json!({"c": v}), "c", [-1.0; 4]);
+    (c[0] >= 0.0).then_some([c[0], c[1], c[2]])
+}
+
+fn colour3(p: &Value, k: &str, d: [f32; 3]) -> [f32; 3] {
+    p.get(k).and_then(colour_value).unwrap_or(d)
+}
+
+/// The Dither command's parameters (DitherTone's panel, plus the names older PhotoCraft versions used:
+/// `dark` / `light`, `black` / `white`, a boolean `invert`, `levels`; the old `midtones` gamma is now `gamma`).
+fn dither_spec(p: &Value) -> algo::DitherSpec {
+    let mut sp = algo::DitherSpec::default();
+    sp.algo = algo::DitherAlgo::from_id(s(p, "algorithm", "floydSteinberg"));
+    sp.scale = i(p, "scale", 4).clamp(1, 64) as u32;
+    sp.input_dpi = i(p, "inputDpi", 300).clamp(25, 1200) as u32;
+    sp.tonal = s(p, "mode", "tonal") != "grade";
+    // A grade render that names its output levels is the older per-channel dither.
+    sp.colorspace = match s(p, "colorspace", if p.get("levels").is_some() { "rgb" } else { "indexed" }) {
+        "gray" | "grey" => algo::Colorspace::Gray,
+        "rgb" => algo::Colorspace::Rgb,
+        _ => algo::Colorspace::Indexed,
+    };
+    sp.tonal_colors = i(p, "tonalMapping", 1).clamp(1, 3) as u8;
+    sp.highlights = f(p, "highlights", sp.highlights).clamp(0.0, 170.0);
+    sp.midtones = f(p, "midtones", sp.midtones).clamp(0.0, 128.0);
+    sp.shadows = f(p, "shadows", sp.shadows).clamp(0.0, 78.0);
+    sp.highlight_color = colour3(p, "highlightColor", sp.highlight_color);
+    sp.midtone_color = colour3(p, "midtoneColor", sp.midtone_color);
+    sp.shadow_color = colour3(p, "shadowColor", sp.shadow_color);
+    if p.get("dark").is_some() || p.get("light").is_some() {
+        let (dark, light) = (colour3(p, "dark", [0.0; 3]), colour3(p, "light", [1.0; 3]));
+        let lum = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        sp.bg_black = lum(dark) <= lum(light);
+        sp.highlight_color = if sp.bg_black { light } else { dark };
+    }
+    match s(p, "background", "") {
+        "black" => sp.bg_black = true,
+        "white" => sp.bg_black = false,
+        _ => {}
+    }
+    sp.knockout = b(p, "knockout", false);
+    if let Some(v) = p.get("black").and_then(Value::as_f64) {
+        sp.levels_low = (v as f32 * 255.0).clamp(0.0, 254.0);
+    }
+    if let Some(v) = p.get("white").and_then(Value::as_f64) {
+        sp.levels_high = (v as f32 * 255.0).clamp(1.0, 255.0);
+    }
+    sp.gamma = f(p, "gamma", 1.0).clamp(0.1, 9.99);
+    sp.levels_low = f(p, "levelsLow", sp.levels_low).clamp(0.0, 254.0);
+    sp.levels_mid = f(p, "levelsMid", sp.levels_mid).clamp(0.0, 255.0);
+    sp.levels_high = f(p, "levelsHigh", sp.levels_high).clamp(1.0, 255.0);
+    sp.luma_black = f(p, "lumaBlack", 0.0).clamp(0.0, 255.0);
+    sp.luma_white = f(p, "lumaWhite", 255.0).clamp(0.0, 255.0);
+    sp.sharpen_strength = f(p, "sharpenStrength", sp.sharpen_strength).clamp(0.0, 200.0);
+    sp.sharpen_radius = f(p, "sharpenRadius", sp.sharpen_radius).clamp(0.0, 100.0);
+    sp.noise = f(p, "noise", 0.0).clamp(-25.0, 50.0);
+    sp.blur = f(p, "blur", 0.0).clamp(0.0, 50.0);
+    sp.indexed_colors = i(p, "indexedColors", 8).clamp(2, 64) as u32;
+    if let Some(a) = p.get("palette").and_then(Value::as_array) {
+        sp.palette = a.iter().filter_map(colour_value).take(256).collect();
+    }
+    sp.spread = f(p, "spread", 100.0).clamp(0.0, 100.0);
+    sp.hue = f(p, "hue", 0.0).clamp(-180.0, 180.0);
+    sp.saturation = f(p, "saturation", 0.0).clamp(-100.0, 100.0);
+    match p.get("invert") {
+        Some(Value::Bool(v)) => sp.tone_invert = *v,
+        Some(v) => sp.invert = v.as_f64().unwrap_or(0.0).clamp(0.0, 100.0) as f32,
+        None => {}
+    }
+    sp.out_levels = i(p, "levels", 2).clamp(2, 256) as u32;
+    sp.amount = f(p, "amount", 100.0).clamp(0.0, 100.0);
+    sp.palette_preset = s(p, "palettePreset", "").to_string();
+    sp.bias_palette = s(p, "biasPalette", "").to_string();
+    sp.bias_strength = f(p, "biasStrength", 0.0).clamp(0.0, 100.0);
+    sp.bias_screen = s(p, "biasStyle", "screen") != "plain";
+    sp.fade = b(p, "fade", true);
+    sp.index_dither = match s(p, "indexDither", "none") {
+        "diffusion" => algo::IndexDither::Diffusion,
+        "pattern" => algo::IndexDither::Pattern,
+        "noise" => algo::IndexDither::Noise,
+        _ => algo::IndexDither::None,
+    };
+    sp.bleed = f(p, "bleed", 0.0).clamp(0.0, 32.0);
+    sp.offset = f(p, "offset", 0.0).clamp(-20.0, 20.0);
+    sp.rounding = b(p, "rounding", false);
+    sp.doc_dpi = f(p, "docDpi", sp.doc_dpi).clamp(1.0, 2400.0);
+    sp.smooth_resample = s(p, "resample", "nearest") != "nearest";
+    sp
+}
+
+/// The Skin Smoothing command's parameters (Portraiture 4's panel; `amount`, `tolerance`, `skinOnly`,
+/// `radius` and a 1-255 `threshold` are the names older PhotoCraft versions used).
+fn skin_spec(p: &Value) -> algo::SkinSpec {
+    let mut sp = algo::SkinSpec::default();
+    sp.fine = f(p, "fine", sp.fine).clamp(0.0, 100.0);
+    sp.medium = f(p, "medium", sp.medium).clamp(0.0, 100.0);
+    sp.large = f(p, "large", sp.large).clamp(0.0, 100.0);
+    let t = f(p, "threshold", sp.threshold);
+    sp.threshold = if t > 100.0 { t / 255.0 * 100.0 } else { t }.clamp(0.0, 100.0);
+    sp.smoothing = f(p, "smoothing", f(p, "amount", sp.smoothing)).clamp(0.0, 100.0);
+    sp.portrait_size = algo::PortraitSize::from_id(s(p, "portraitSize", "auto"));
+    sp.mask = b(p, "mask", b(p, "skinOnly", sp.mask));
+    sp.mask_hue = f(p, "maskHue", sp.mask_hue).clamp(0.0, 100.0);
+    sp.mask_sat = f(p, "maskSat", sp.mask_sat).clamp(0.0, 100.0);
+    sp.mask_lum = f(p, "maskLum", sp.mask_lum).clamp(0.0, 100.0);
+    sp.mask_latitude = f(p, "maskLatitude", f(p, "tolerance", sp.mask_latitude)).clamp(0.0, 100.0);
+    sp.enhance = b(p, "enhance", sp.enhance);
+    sp.use_mask = b(p, "useMask", sp.use_mask);
+    sp.sharpness = f(p, "sharpness", 0.0).clamp(0.0, 100.0);
+    sp.softness = f(p, "softness", 0.0).clamp(0.0, 100.0);
+    sp.warmth = f(p, "warmth", 0.0).clamp(-100.0, 100.0);
+    sp.tint = f(p, "tint", 0.0).clamp(-100.0, 100.0);
+    sp.brightness = f(p, "brightness", 0.0).clamp(-100.0, 100.0);
+    sp.contrast = f(p, "contrast", 0.0).clamp(-100.0, 100.0);
+    sp.texture = f(p, "texture", 0.0).clamp(0.0, 100.0);
+    sp.radius = p.get("radius").and_then(Value::as_f64).map(|v| (v as f32).clamp(1.0, 40.0));
+    sp
+}
 fn undefined(p: &Value, d: &str) -> UndefinedAreas {
     match s(p, "undefinedAreas", d) {
         "repeat" => UndefinedAreas::Repeat,
@@ -93,27 +213,8 @@ pub fn params_for(id: &str, p: &Value) -> Option<FilterParams> {
             },
             seed: seed(p),
         },
-        "filter.pixelate.dither" => FilterParams::Dither {
-            algo: algo::DitherAlgo::from_id(s(p, "algorithm", "floydSteinberg")),
-            scale: i(p, "scale", 1).clamp(1, 64) as i32,
-            levels: i(p, "levels", 2).clamp(2, 256) as u32,
-            tonal: s(p, "mode", "tonal") != "grade",
-            black: f(p, "black", 0.0).clamp(0.0, 0.99),
-            white: f(p, "white", 1.0).clamp(0.01, 1.0),
-            mid: f(p, "midtones", 1.0).clamp(0.1, 9.99),
-            invert: b(p, "invert", false),
-            dark: colour(p, "dark", BLACK),
-            light: colour(p, "light", WHITE),
-            amount: f(p, "amount", 100.0).clamp(0.0, 100.0),
-        },
-        "filter.noise.skinSmoothing" => FilterParams::SkinSmooth {
-            radius: f(p, "radius", 6.0).clamp(1.0, 40.0),
-            threshold: f(p, "threshold", 24.0).clamp(1.0, 255.0),
-            amount: f(p, "amount", 70.0).clamp(0.0, 100.0),
-            texture: f(p, "texture", 25.0).clamp(0.0, 100.0),
-            tolerance: f(p, "tolerance", 40.0).clamp(0.0, 100.0),
-            skin_only: b(p, "skinOnly", true),
-        },
+        "filter.pixelate.dither" => FilterParams::Dither(Box::new(dither_spec(p))),
+        "filter.noise.skinSmoothing" => FilterParams::SkinSmooth(Box::new(skin_spec(p))),
         "filter.pixelate.pointillize" => {
             FilterParams::Pointillize { cell_size: f(p, "cellSize", 5.0).clamp(3.0, 300.0), seed: seed(p), background: colour(p, "background", WHITE) }
         }
@@ -441,6 +542,15 @@ fn map_from_document(doc: &Document, layer: Option<u64>) -> Option<algo::Image> 
 /// Resolves inputs that live outside the target layer: Displace's map (`mapPath`, or
 /// `mapDocument` index with optional `mapLayer` id).
 pub(crate) fn resolve(s: &Session, fp: &mut FilterParams, p: &Value) -> Result<()> {
+    // The dither's beam smoothing follows the document's own resolution unless the command names one.
+    if let FilterParams::Dither(spec) = fp {
+        if p.get("docDpi").is_none()
+            && let Some(d) = s.active()
+        {
+            spec.doc_dpi = d.doc.resolution_dpi.clamp(1.0, 2400.0);
+        }
+        return Ok(());
+    }
     let FilterParams::Displace { map, .. } = fp else { return Ok(()) };
     if map.is_some() {
         return Ok(());
@@ -568,13 +678,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "filter.pixelate.dither",
             "Dither…",
             ["Filter", "Pixelate"],
-            r##"{"algorithm":"floydSteinberg|atkinson|sierra|stucki|burkes|bayer2|bayer4|bayer8|halftone|noise","mode":"tonal|grade","scale":1..64=1,"levels":2..256=2,"black":0..0.99=0,"white":0.01..1=1,"midtones":0.1..9.99=1,"invert":bool,"dark":json,"light":json,"amount":0..100=100}"##
+            r##"{"algorithm":"floydSteinberg|jarvisJudiceNinke|stucki|burkes|atkinson|rowModulation|columnModulation|dispersedModulation|mediumModulation|heavyModulation|circuitModulation|tiltModulation|gridModulation|sierra|sierraTwoRow|sierraLite|skipNeighbours|skip1Neighbours|skip2Neighbours|matrix|knit|crossSquare|serpentine|rektBlock|variableHatch|bayer2|bayer4|bayer8|halftone|halftone225|halftone45|star|grid|verticalStitch|horizontalStitch|clock|cyber|biThread|bytewav|bitslash|mosaicHalftone|zModulation|diamondHalftone|squareHalftone|hBeamModulation|vBeamModulation|xeroxGrain|noise","mode":"tonal|grade","scale":1..25=4,"inputDpi":75..600=300,"tonalMapping":1..3=1,"highlights":0..170=85,"midtones":0..128=96,"shadows":0..78=78,"highlightColor":json,"midtoneColor":json,"shadowColor":json,"background":"black|white","knockout":bool,"levelsLow":0..255=0,"levelsMid":0..255=127,"levelsHigh":0..255=255,"lumaBlack":0..255=0,"lumaWhite":0..255=255,"sharpenStrength":0..200=1,"sharpenRadius":0..100=1,"noise":-25..50=0,"blur":0..50=0,"colorspace":"indexed|rgb|gray","indexedColors":2..64=8,"palette":json,"spread":0..100=100,"hue":-180..180=0,"saturation":-100..100=0,"invert":0..100=0,"amount":0..100=100,"palettePreset":"name of a palette preset of the installed DitherTone","biasPalette":"name of one of its bias palettes","biasStrength":0..100=0,"biasStyle":"screen|plain","fade":bool=true,"indexDither":"none|diffusion|pattern|noise","bleed":0..32=0,"offset":-20..20=0,"rounding":bool=false,"docDpi":number,"resample":"nearest|smooth"}"##
         ),
         cmd!(
             "filter.noise.skinSmoothing",
             "Skin Smoothing…",
             ["Filter", "Noise"],
-            r##"{"radius":1..40=6,"threshold":1..255=24,"amount":0..100=70,"texture":0..100=25,"tolerance":0..100=40,"skinOnly":bool=true}"##
+            r##"{"fine":0..100=0,"medium":0..100=6,"large":0..100=10,"threshold":0..100=20,"smoothing":0..100=100,"portraitSize":"auto|small|medium|large","mask":bool=true,"maskHue":0..100=98,"maskSat":0..100=26,"maskLum":0..100=50,"maskLatitude":0..100=86,"enhance":bool=true,"useMask":bool,"sharpness":0..100=0,"softness":0..100=0,"warmth":-100..100=0,"tint":-100..100=0,"brightness":-100..100=0,"contrast":-100..100=0,"texture":0..100=0}"##
         ),
         cmd!("filter.pixelate.pointillize", "Pointillize…", ["Filter", "Pixelate"], r##"{"cellSize":3..300=5,"seed":u32=0,"background":json}"##),
         // Stylize
