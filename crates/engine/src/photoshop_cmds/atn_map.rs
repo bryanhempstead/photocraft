@@ -60,6 +60,10 @@ fn target(d: Option<&Descriptor>) -> (String, String) {
 
 /// Map one step.
 pub fn map_step(step: &AtnStep) -> Mapped {
+    // Steps that address layers, channels and the selection by reference.
+    if let Some(m) = super::atn_play::map(step) {
+        return m;
+    }
     let d = step.descriptor.as_ref();
     let has = |k: &str| d.is_some_and(|d| d.get(k).is_some());
     match step.event.trim() {
@@ -69,7 +73,7 @@ pub fn map_step(step: &AtnStep) -> Mapped {
         "desaturate" | "Dstt" => Mapped::Run("image.adjustments.desaturate", json!({})),
         "flattenImage" | "FltI" => Mapped::Run("layer.flattenImage", json!({})),
         "mergeVisible" | "MrgV" if !has("Dplc") => Mapped::Run("layer.mergeVisible", json!({})),
-        "mergeVisible" | "MrgV" | "mergeLayersNew" => Mapped::Run("layer.stampVisible", json!({})),
+        "mergeVisible" | "MrgV" => Mapped::Run("layer.stampVisible", json!({})),
         "clouds" | "Clds" => Mapped::Run("filter.render.clouds", json!({})),
         "findEdges" | "FndE" => Mapped::Run("filter.stylize.findEdges", json!({})),
         "rasterizeLayer" | "rasterizeTypeLayer" => Mapped::Run("layer.rasterize.layer", json!({})),
@@ -156,7 +160,8 @@ mod tests {
                 }]),
             )
             .with("T   ", D::Enumerated { type_id: Id::new("Ordn"), value: Id::new("None") });
-        assert_eq!(map_step(&step("set", Some(none))), Mapped::Run("select.deselect", json!({})));
+        // Set Selection to None is a no-op when nothing is selected, so it goes through the interpreter.
+        assert_eq!(map_step(&step("set", Some(none))), Mapped::Run("actions.psStep", json!({"op": "deselect"})));
         assert_eq!(map_step(&step("select", None)), Mapped::Unsupported);
         let mut off = step("invert", None);
         off.enabled = false;

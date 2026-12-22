@@ -70,7 +70,7 @@ const BLEND_LONG_NAMES: [(BlendMode, &str); 17] = [
 ];
 
 /// A blend-mode enum from either its four-character code or its long string ID.
-pub(crate) fn blend_from_id(v: &[u8]) -> Option<BlendMode> {
+pub fn blend_from_id(v: &[u8]) -> Option<BlendMode> {
     BLEND_NAMES.iter().chain(&BLEND_LONG_NAMES).find(|(_, n)| n.as_bytes() == v).map(|(m, _)| *m)
 }
 
@@ -294,7 +294,12 @@ const KINDS: [(&str, &str); 10] = [
 /// Parses `lfx2` block data: `(master switch, effects)`.
 pub fn parse_lfx2(data: &[u8]) -> Option<(bool, Vec<Effect>)> {
     let (vd, _) = VersionedDescriptor::parse_prefix(data.get(4..)?).ok()?;
-    let d = vd.descriptor;
+    Some(effects_from_descriptor(&vd.descriptor))
+}
+
+/// The effects of a layer-effects (`Lefx`) descriptor, as `lfx2` stores them and as a Photoshop
+/// action's `Set Layer Style` step carries them: `(master switch, effects)`.
+pub fn effects_from_descriptor(d: &Descriptor) -> (bool, Vec<Effect>) {
     let master = !matches!(d.get("masterFXSwitch"), Some(Value::Boolean(false)));
     let mut out = Vec::new();
     for (single, multi) in KINDS {
@@ -310,7 +315,7 @@ pub fn parse_lfx2(data: &[u8]) -> Option<(bool, Vec<Effect>)> {
                 }
             }
             _ => {
-                if let Some(x) = get_desc(&d, single)
+                if let Some(x) = get_desc(d, single)
                     && let Some(e) = parse_one(single, x)
                 {
                     out.push(e);
@@ -318,7 +323,7 @@ pub fn parse_lfx2(data: &[u8]) -> Option<(bool, Vec<Effect>)> {
             }
         }
     }
-    Some((master, out))
+    (master, out)
 }
 
 fn unit(u: &[u8; 4], v: f32) -> Value {
@@ -755,6 +760,18 @@ mod tests {
         assert!(effects.iter().all(|effect| !effect.enabled()));
         assert!(effects.iter().any(|effect| effect.label() == "Stroke"));
         assert!(effects.iter().any(|effect| effect.label() == "Color Overlay"));
+    }
+
+    #[test]
+    fn effects_come_straight_from_an_action_descriptor() {
+        // The descriptor an action's `Set Layer Style` step carries is the `lfx2` descriptor.
+        let data = write_lfx2(false, &sample_effects());
+        let (vd, _) = VersionedDescriptor::parse_prefix(&data[4..]).unwrap();
+        let (master, effects) = effects_from_descriptor(&vd.descriptor);
+        assert!(!master);
+        approx(&sample_effects(), &effects);
+        // Nothing in it, nothing out.
+        assert_eq!(effects_from_descriptor(&Descriptor::new("Lefx")), (true, Vec::new()));
     }
 
     #[test]

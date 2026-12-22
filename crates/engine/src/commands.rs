@@ -173,6 +173,22 @@ pub(crate) fn layer_param(s: &Session, p: &Value) -> Result<LayerId> {
         None => s.active().and_then(|d| d.active_layer).ok_or(EngineError::Other("no active layer".into())),
     }
 }
+/// A Layers panel color label by name (`"green"`).
+pub fn label_from_str(s: &str) -> Option<photocraft_doc::LabelColor> {
+    use photocraft_doc::LabelColor as L;
+    Some(match s.to_ascii_lowercase().as_str() {
+        "none" => L::None,
+        "red" => L::Red,
+        "orange" => L::Orange,
+        "yellow" => L::Yellow,
+        "green" => L::Green,
+        "blue" => L::Blue,
+        "violet" => L::Violet,
+        "gray" | "grey" => L::Gray,
+        _ => return None,
+    })
+}
+
 pub fn blend_from_str(s: &str) -> Option<BlendMode> {
     let norm = |x: &str| x.to_ascii_lowercase().replace([' ', '_', '-', '(', ')'], "");
     let want = norm(s);
@@ -495,7 +511,7 @@ fn build() -> Vec<CommandSpec> {
             "Layer Properties",
             [],
             None,
-            r##"{"layer":id?,"name":str?,"visible":bool?,"opacity":0..1?,"fill":0..1?,"blend":"Multiply|…"?,"clipped":bool?,"locked":bool?,"locks":{"transparency","pixels","position","artboard","all":bool}?,"channels":[bool,…]? (Advanced Blending: which color channels blend, R G B / C M Y K / L a b)}"##,
+            r##"{"layer":id?,"name":str?,"visible":bool?,"opacity":0..1?,"fill":0..1?,"blend":"Multiply|…"?,"clipped":bool?,"locked":bool?,"locks":{"transparency","pixels","position","artboard","all":bool}?,"channels":[bool,…]? (Advanced Blending: which color channels blend, R G B / C M Y K / L a b),"label":"none|red|orange|yellow|green|blue|violet|gray"? (Layers panel color)}"##,
             has_layer,
             |s, p| {
                 let id = layer_param(s, p)?;
@@ -524,6 +540,9 @@ fn build() -> Vec<CommandSpec> {
                     }
                     if let Some(v) = p.get("clipped").and_then(Value::as_bool) {
                         l.clipped = v;
+                    }
+                    if let Some(v) = p.get("label").and_then(Value::as_str) {
+                        l.label = label_from_str(v).ok_or_else(|| bad("layer.setProps", format!("unknown label color `{v}`")))?;
                     }
                     if let Some(v) = p.get("locked").and_then(Value::as_bool) {
                         l.locks.all = v;

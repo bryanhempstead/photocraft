@@ -6,7 +6,9 @@
 //! pattern and swatch sets) are skipped unless asked for: they are Adobe's, and PhotoCraft has its
 //! own. The user's own content is imported into the user's preset store at run time.
 
+mod atn_grain;
 pub mod atn_map;
+pub mod atn_play;
 pub mod kys;
 
 #[cfg(test)]
@@ -542,6 +544,16 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: always,
             journal: false,
             run: import_atn,
+        },
+        CommandSpec {
+            id: atn_play::STEP_ID,
+            label: "Play Photoshop Step",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"op":"selectLayer|newLayer|newFill|newAdjustment|setAdjustment|setFillColor|group|duplicate|setLayer|layerStyle|newMask|targetChannel|newChannel|deleteChannel|duplicateChannel|saveSelection|loadSelection|selectRect|transform|convertMode|canvasSize|blurGallery|play", …the op's params} (one step of an imported Photoshop action that addresses layers, channels or the selection by reference; written by actions.importAtn, resolved against the document when it plays)"##,
+            enabled: always,
+            journal: false,
+            run: atn_play::run_step,
         },
         CommandSpec {
             id: "file.migrateFromPhotoshop",

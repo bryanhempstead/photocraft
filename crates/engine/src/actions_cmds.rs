@@ -192,7 +192,7 @@ fn stop(s: &mut Session, _p: &Value) -> Result<Value> {
     Ok(json!({"action": name, "steps": n}))
 }
 
-fn run_recorded(s: &mut Session, steps: &[(String, Value)], from: usize) -> (u64, Option<Value>) {
+pub(crate) fn run_recorded(s: &mut Session, steps: &[(String, Value)], from: usize) -> (u64, Option<Value>) {
     let mut ran = 0u64;
     let mut failed = None;
     for (i, (id, params)) in steps.iter().enumerate().skip(from) {
