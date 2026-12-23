@@ -6,6 +6,7 @@
 //! an ActionDescriptor interpreter PhotoCraft doesn't have yet; they are reported as unsupported
 //! rather than guessed at.
 
+use super::atn_play;
 use photocraft_psd::atn::AtnStep;
 use photocraft_psd::descriptor::{Descriptor, ReferenceItem, Value as D};
 use serde_json::{Value, json};
@@ -120,14 +121,26 @@ pub fn map_action(steps: &[AtnStep]) -> (Vec<(String, Value)>, Vec<String>, Vec<
     let mut run = Vec::new();
     let mut unsupported = Vec::new();
     let mut names = Vec::new();
+    // True while a smart object's filter mask is the target: PhotoCraft has no editable filter mask, so
+    // the filters and adjustments aimed at it are dropped rather than applied to the smart object itself.
+    let mut on_filter_mask = false;
     for s in steps {
         let label = if s.name.trim().is_empty() { s.event.clone() } else { s.name.trim().to_string() };
         names.push(if s.enabled { label.clone() } else { format!("{label} (off)") });
         if !s.enabled {
             continue;
         }
+        if atn_play::selects_filter_mask(s) {
+            on_filter_mask = true;
+            continue;
+        }
         match map_step(s) {
-            Mapped::Run(id, p) => run.push((id.to_string(), p)),
+            Mapped::Run(id, _) if on_filter_mask && (id.starts_with("filter.") || id.starts_with("image.adjustments.")) => {}
+            Mapped::Run(id, p) => {
+                // Selecting a layer or channel ends the filter-mask target.
+                on_filter_mask &= !(id == atn_play::STEP_ID && matches!(p.get("op").and_then(Value::as_str), Some("selectLayer" | "targetChannel")));
+                run.push((id.to_string(), p));
+            }
             Mapped::Skip => {}
             Mapped::Unsupported => unsupported.push(label),
         }

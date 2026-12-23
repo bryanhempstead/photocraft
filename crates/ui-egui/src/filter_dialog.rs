@@ -262,6 +262,17 @@ fn choice_label(v: &str) -> String {
     label(v)
 }
 
+/// Choice lists read at run time rather than written in the command's spec: Dither's palette presets and
+/// bias palettes come from the installed DitherTone plug-in ("none" alone when it is absent).
+fn runtime_choices(command: &str, key: &str) -> Option<Vec<String>> {
+    let names = match (command, key) {
+        ("filter.pixelate.dither", "palettePreset") => photocraft_algo::dither_palette_presets(),
+        ("filter.pixelate.dither", "biasPalette") => photocraft_algo::dither_bias_palettes(),
+        _ => return None,
+    };
+    Some(std::iter::once("none".to_string()).chain(names).collect())
+}
+
 fn uses_logarithmic_slider(min: f32, max: f32) -> bool {
     min > 0.0 && max / min > 500.0
 }
@@ -311,10 +322,14 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                 f.insert(p.key, json!((v * 10.0).round() / 10.0));
             }
             Kind::Choice(options) => {
+                // Names that exist only at run time (the installed plug-in's presets) replace the spec's list
+                // and are shown as they are written.
+                let runtime = runtime_choices(&cmd, &p.key);
+                let options = runtime.clone().unwrap_or(options);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(label(&p.key)).color(t.text_dim));
-                    let mut cur = f.get(&p.key).and_then(Value::as_str).unwrap_or(&options[0]).to_string();
-                    let labels: Vec<String> = options.iter().map(|o| choice_label(o)).collect();
+                    let mut cur = f.get(&p.key).and_then(Value::as_str).or(options.first().map(String::as_str)).unwrap_or_default().to_string();
+                    let labels: Vec<String> = options.iter().map(|o| if runtime.is_some() { o.clone() } else { choice_label(o) }).collect();
                     let opts: Vec<(String, &str)> = options.iter().cloned().zip(labels.iter().map(String::as_str)).collect();
                     crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &mut cur, &opts, 170.0);
                     f.insert(p.key.clone(), json!(cur));
@@ -461,6 +476,37 @@ mod tests {
         f.insert("__command".into(), json!("edit.autoAlignLayers"));
         egui::Context::default().run_ui(Default::default(), |ui| body(ui, &mut f)).textures_delta.clear();
         assert!(!params_of(&f).as_object().unwrap().contains_key("reference"), "{f:?}");
+    }
+
+    /// Dither's palette lists come from the plug-in at run time ("none" alone without it), the dialog
+    /// writes a usable value for every control, and nothing it writes breaks the command.
+    #[test]
+    fn dither_dialog_lists_plugin_palettes_and_runs() {
+        let presets = runtime_choices("filter.pixelate.dither", "palettePreset").unwrap();
+        assert_eq!(presets.first().map(String::as_str), Some("none"));
+        assert_eq!(presets.len(), photocraft_algo::dither_palette_presets().len() + 1);
+        assert_eq!(runtime_choices("filter.pixelate.dither", "biasPalette").unwrap()[0], "none");
+        assert!(runtime_choices("filter.blur.gaussianBlur", "radius").is_none());
+        let spec = photocraft_engine::commands::find("filter.pixelate.dither").unwrap().params;
+        let keys: Vec<String> = parse_spec(spec).into_iter().map(|p| p.key).collect();
+        for k in ["palettePreset", "biasPalette", "biasStrength", "biasStyle", "fade", "indexDither", "bleed", "offset", "rounding", "resample"] {
+            assert!(keys.iter().any(|x| x == k), "{k} is in the dialog");
+        }
+        let mut f = Map::new();
+        f.insert("__command".into(), json!("filter.pixelate.dither"));
+        egui::Context::default().run_ui(Default::default(), |ui| body(ui, &mut f)).textures_delta.clear();
+        let p = params_of(&f);
+        assert_eq!(p["palettePreset"], "none");
+        assert!(p.get("docDpi").is_none(), "the document's own resolution is used: {p}");
+        let doc = Document::with_background(
+            "d",
+            photocraft_doc::Size::new(32, 32),
+            photocraft_doc::ColorMode::Rgb,
+            photocraft_doc::SampleType::U8,
+            photocraft_doc::Color::gray(0.5),
+        );
+        let bg = doc.layers[0].id;
+        assert!(preview_document(&doc, Some(bg), "filter.pixelate.dither", &p, 1).is_some());
     }
 
     #[test]

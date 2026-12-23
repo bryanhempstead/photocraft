@@ -161,7 +161,8 @@ enum LayerRef {
     /// `Ordn.Nxt`: one step toward the front (Move).
     Next,
     Name(String),
-    Index,
+    /// `indx`: an absolute position (0 = the bottom of the stack).
+    Index(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +175,8 @@ enum ChanRef {
     Named(String),
     /// A single color channel (`Rd  `, `Grn `, `Bl  `…).
     Color(String),
+    /// A smart object's filter mask (`Chnl.filterMask`).
+    FilterMask,
     Other,
 }
 
@@ -185,6 +188,8 @@ enum Tgt {
     Selection,
     Foreground,
     Background,
+    /// `prop(Lyr, Bckg)`: the Background layer, as the thing `Set` turns into a normal layer.
+    BackgroundLayer,
     /// `prop(Prpr, Lefx)` of the target layer.
     Effects,
     /// `enum(AdjL, Ordn, Trgt)`.
@@ -220,6 +225,7 @@ fn parse_items(items: &[ReferenceItem]) -> Option<Tgt> {
                     "Msk" => ChanRef::Mask,
                     "Trsp" => ChanRef::Transparency,
                     "Rd" | "Grn" | "Bl" | "Cyn" | "Mgnt" | "Ylw" | "Blck" => ChanRef::Color(v),
+                    "filterMask" => ChanRef::FilterMask,
                     _ => ChanRef::Other,
                 })),
                 ("AdjL", "Ordn") if v == "Trgt" => Some(Tgt::Adjustment),
@@ -232,11 +238,12 @@ fn parse_items(items: &[ReferenceItem]) -> Option<Tgt> {
             "Chnl" => Some(Tgt::Chan(ChanRef::Named(name.to_string_lossy()))),
             _ => None,
         },
-        [R::Index { class, .. }] if sid(&class.class_id) == "Lyr" => Some(Tgt::Layer(LayerRef::Index)),
+        [R::Index { class, index }] if sid(&class.class_id) == "Lyr" => Some(Tgt::Layer(LayerRef::Index(*index))),
         [R::Property { class, key }] => match (sid(&class.class_id).as_str(), sid(key).as_str()) {
             ("Chnl", "fsel") => Some(Tgt::Selection),
             ("Clr", "FrgC") => Some(Tgt::Foreground),
             ("Clr", "BckC") => Some(Tgt::Background),
+            ("Lyr", "Bckg") => Some(Tgt::BackgroundLayer),
             _ => None,
         },
         [R::Property { class: pc, key }, R::Enumerated { class, type_id, value }]
@@ -490,6 +497,15 @@ fn adjustment_of(d: &Descriptor) -> Option<(&'static str, Value)> {
 // ---------------------------------------------------------------------------------------------
 // Events
 
+/// A `Select` of a smart object's filter mask. PhotoCraft's filter mask can't be targeted (filters and
+/// adjustments run on pixels, a layer mask or an alpha channel), so [`super::atn_map::map_action`] reads
+/// the select as "what follows edits the filter mask" and drops those edits until the next layer or
+/// channel select (see the GLASS actions: Clouds, Gaussian Blur and Levels on the mask).
+pub(super) fn selects_filter_mask(step: &AtnStep) -> bool {
+    let is_select = matches!(step.event.trim(), "select" | "slct");
+    is_select && step.descriptor.as_ref().and_then(|d| tgt(d, "null")) == Some(Tgt::Chan(ChanRef::FilterMask))
+}
+
 /// Map one step the interpreter knows the event of. `None` means the event is not one of its
 /// own; `Some(Mapped::Unsupported)` means it is, but this descriptor shape is not understood.
 pub fn map(step: &AtnStep) -> Option<Mapped> {
@@ -609,6 +625,18 @@ fn set(d: &Descriptor) -> Option<Mapped> {
             run("tools.setColors", json!({ key: hex(rgb_of(as_obj(t)?)?) }))
         }
         Tgt::Layer(LayerRef::Target) => set_layer(as_obj(t)?),
+        // `Set Background` to a layer "Layer 0" (100%, Normal) is Layer From Background.
+        Tgt::BackgroundLayer => {
+            let t = as_obj(t)?;
+            let plain = only_keys(t, &["Nm", "Opct", "Md"])
+                && (t.at("Nm").is_none() || text(t, "Nm").as_deref() == Some("Layer 0"))
+                && (t.at("Opct").is_none() || percent(t, "Opct") == Some(100.0))
+                && (t.at("Md").is_none() || en(t, "Md").is_some_and(|m| m == "normal" || m == "Nrml"));
+            if !plain {
+                return None;
+            }
+            run("layer.new.layerFromBackground", json!({}))
+        }
         Tgt::Effects => {
             let (master, effects) = photocraft_io::effects_map::effects_from_descriptor(as_obj(t)?);
             if !master {
@@ -811,6 +839,8 @@ fn move_layer(d: &Descriptor) -> Option<Mapped> {
     match tgt(d, "T")? {
         Tgt::Layer(LayerRef::Previous) => run("layer.arrange.sendBackward", json!({})),
         Tgt::Layer(LayerRef::Next) => run("layer.arrange.bringForward", json!({})),
+        // Index 0 is the bottom of the stack; other positions are not read.
+        Tgt::Layer(LayerRef::Index(0)) => run("layer.arrange.sendToBack", json!({})),
         _ => None,
     }
 }
@@ -839,7 +869,7 @@ fn show_hide(d: &Descriptor, show: bool) -> Option<Mapped> {
 }
 
 fn transform(d: &Descriptor) -> Option<Mapped> {
-    if !only_keys(d, &["null", "FTcs", "Ofst", "Pstn", "Rltv", "Wdth", "Hght", "Usng", "Intr"]) {
+    if !only_keys(d, &["null", "FTcs", "Ofst", "Pstn", "Rltv", "Wdth", "Hght", "Usng", "Intr", "Angl", "Skew"]) {
         return None;
     }
     if !matches!(tgt(d, "null")?, Tgt::Layer(LayerRef::Target)) {
@@ -894,7 +924,21 @@ fn transform(d: &Descriptor) -> Option<Mapped> {
     if sx == 0.0 || sy == 0.0 {
         return None;
     }
-    op(json!({"op": "transform", "dx": dx, "dy": dy, "sx": sx, "sy": sy, "pivot": pivot, "interpolation": interp}))
+    // Rotation (`Angl`, degrees, clockwise) and skew (`Skew`, a point of horizontal / vertical angles).
+    let degrees = |v: &D, limit: f64| -> Option<f64> { (unit(v).as_deref() == Some("#Ang")).then(|| number(v)).flatten().filter(|a| a.abs() <= limit) };
+    let angle = match d.at("Angl") {
+        Some(v) => degrees(v, 360.0)?,
+        None => 0.0,
+    };
+    let (skew_h, skew_v) = match obj(d, "Skew") {
+        Some(k) => (degrees(k.at("Hrzn")?, 85.0)?, degrees(k.at("Vrtc")?, 85.0)?),
+        None if d.at("Skew").is_some() => return None,
+        None => (0.0, 0.0),
+    };
+    op(json!({
+        "op": "transform", "dx": dx, "dy": dy, "sx": sx, "sy": sy, "pivot": pivot, "interpolation": interp,
+        "angle": angle, "skewH": skew_h, "skewV": skew_v,
+    }))
 }
 
 fn fill(d: &Descriptor) -> Option<Mapped> {
@@ -1445,7 +1489,12 @@ fn transform_op(s: &mut Session, p: &Value) -> Result<Value> {
         "bottomRight" => (x1, y1),
         other => return Err(bad(format!("unknown pivot `{other}`"))),
     };
-    let matrix = [sx, 0.0, 0.0, sy, px - sx * px + dx, py - sy * py + dy];
+    // Scale, then skew (x += y·tan h, y += x·tan v), then rotate clockwise, all about the pivot.
+    let (angle, skew_h, skew_v) = (f("angle", 0.0).to_radians(), f("skewH", 0.0).to_radians().tan(), f("skewV", 0.0).to_radians().tan());
+    let (sin, cos) = angle.sin_cos();
+    let (k00, k01, k10, k11) = (sx, skew_h * sy, skew_v * sx, sy);
+    let (l00, l01, l10, l11) = (cos * k00 - sin * k10, cos * k01 - sin * k11, sin * k00 + cos * k10, sin * k01 + cos * k11);
+    let matrix = [l00, l10, l01, l11, px + dx - (l00 * px + l01 * py), py + dy - (l10 * px + l11 * py)];
     let interp = p.get("interpolation").and_then(Value::as_str).unwrap_or("bicubic");
     s.execute("edit.transform", json!({"matrix": matrix, "interpolation": interp, "target": target}))
 }
@@ -1710,21 +1759,99 @@ mod tests {
     #[test]
     fn shapes_the_interpreter_does_not_know_stay_unsupported() {
         let map = |e: &AtnStep| crate::photoshop_cmds::atn_map::map_step(e);
-        // A smart filter's mask channel.
+        // A smart filter's mask channel alone: only an action's pass over its steps reads it (below).
         let fm = step("select", Descriptor::new("slct").with("null", rf(vec![chan("filterMask")])));
         assert_eq!(map(&fm), Mapped::Unsupported);
-        // Moving a layer to an absolute index.
-        let to_index = ReferenceItem::Index { class: id("Lyr "), index: 0 };
+        // Moving a layer to an absolute index other than the bottom.
+        let to_index = ReferenceItem::Index { class: id("Lyr "), index: 3 };
         let mv = step("move", Descriptor::new("move").with("null", rf(vec![ord("Lyr ", "Trgt")])).with("T   ", rf(vec![to_index])));
         assert_eq!(map(&mv), Mapped::Unsupported);
-        // A rotation or skew in a transform.
-        let rot =
-            step("transform", Descriptor::new("Trnf").with("null", rf(vec![ord("Lyr ", "Trgt")])).with("Angl", D::UnitFloat { unit: *b"#Ang", value: 5.0 }));
-        assert_eq!(map(&rot), Mapped::Unsupported);
+        // A rotation in some other unit, and a skew that is not a point.
+        let t = || Descriptor::new("Trnf").with("null", rf(vec![ord("Lyr ", "Trgt")]));
+        assert_eq!(map(&step("transform", t().with("Angl", prc(5.0)))), Mapped::Unsupported);
+        assert_eq!(map(&step("transform", t().with("Skew", D::Double(1.0)))), Mapped::Unsupported);
+        assert_eq!(map(&step("transform", t().with("Angl", D::UnitFloat { unit: *b"#Ang", value: 720.0 }))), Mapped::Unsupported);
         // A pivot dragged far off the frame centre.
         let off = Descriptor::new("Ofst").with("Hrzn", prc(40.0)).with("Vrtc", prc(0.0));
         let far = step("transform", Descriptor::new("Trnf").with("null", rf(vec![ord("Lyr ", "Trgt")])).with("Usng", D::Descriptor(off)));
         assert_eq!(map(&far), Mapped::Unsupported);
+    }
+
+    fn ang(v: f64) -> D {
+        D::UnitFloat { unit: *b"#Ang", value: v }
+    }
+
+    /// The recorded CUTOUT FINAL transform (a tiny straighten) maps and runs; a 90 degree rotation turns the frame.
+    #[test]
+    fn transform_rotates_and_skews_about_the_pivot() {
+        let mut s = session();
+        s.execute("layer.new.layer", json!({"name": "bar"})).unwrap();
+        s.execute("select.rect", json!({"x": 10, "y": 20, "width": 40, "height": 10})).unwrap();
+        s.execute("edit.fill", json!({"contents": "black"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        let size = |s: &Session| {
+            let st = s.active().unwrap();
+            let b = crate::transform_cmds::transform_bounds(&st.doc, st.doc.layer(st.active_layer.unwrap()).unwrap());
+            (b.width(), b.height())
+        };
+        assert_eq!(size(&s), (40, 10));
+        let t = || Descriptor::new("Trnf").with("null", rf(vec![ord("Lyr ", "Trgt")])).with("Intr", enum_v("Intp", "Bcbc"));
+        let turn = step("transform", t().with("Angl", ang(90.0)));
+        let (id, p) = run_of(&turn);
+        assert_eq!((id.as_str(), p["angle"].as_f64()), ("actions.psStep", Some(90.0)));
+        play(&mut s, &turn).unwrap();
+        let (w, h) = size(&s);
+        assert!(w.abs_diff(10) <= 2 && h.abs_diff(40) <= 2, "turned a quarter: {w}x{h}");
+        // The recorded one: a fraction of a degree of rotation and skew, scale about 100%.
+        let skew = Descriptor::new("Pnt").with("Hrzn", ang(0.1088930564033324)).with("Vrtc", ang(0.0));
+        let cutout = step(
+            "transform",
+            t().with("Wdth", prc(100.29346644616366)).with("Hght", prc(99.96645183026945)).with("Skew", D::Descriptor(skew)).with("Angl", ang(0.19)),
+        );
+        play(&mut s, &cutout).unwrap();
+        let (w, h) = size(&s);
+        assert!(w.abs_diff(10) <= 3 && h.abs_diff(40) <= 3, "still about the same size: {w}x{h}");
+        // No rotation or skew: the plain scale and move path is unchanged.
+        let plain = step("transform", t().with("Wdth", prc(200.0)));
+        let (_, p) = run_of(&plain);
+        assert_eq!((p["angle"].as_f64(), p["skewH"].as_f64(), p["skewV"].as_f64()), (Some(0.0), Some(0.0), Some(0.0)));
+    }
+
+    /// The Mixer Brush setup: Set Background to "Layer 0", then Move to index 0 (the bottom).
+    #[test]
+    fn background_to_layer_and_move_to_the_bottom() {
+        let mut s = session();
+        let bckg = ReferenceItem::Property { class: id("Lyr "), key: Id::new("Bckg") };
+        let to = Descriptor::new("Lyr ").with("Nm  ", D::Text(UnicodeString::new("Layer 0"))).with("Opct", prc(100.0)).with("Md  ", enum_v("BlnM", "normal"));
+        let set = step("set", Descriptor::new("setd").with("null", rf(vec![bckg.clone()])).with("T   ", D::Descriptor(to)));
+        assert_eq!(run_of(&set).0, "layer.new.layerFromBackground");
+        play(&mut s, &set).unwrap();
+        assert_eq!(layer_names(&s), vec!["Layer 0"]);
+        s.execute("layer.new.layer", json!({"name": "top"})).unwrap();
+        let to_bottom = ReferenceItem::Index { class: id("Lyr "), index: 0 };
+        let mv = step("move", Descriptor::new("move").with("null", rf(vec![ord("Lyr ", "Trgt")])).with("T   ", rf(vec![to_bottom])));
+        assert_eq!(run_of(&mv).0, "layer.arrange.sendToBack");
+        play(&mut s, &mv).unwrap();
+        assert_eq!(s.active().unwrap().doc.layers.first().map(|l| l.name.clone()), Some("top".to_string()));
+        // A renamed result is not "Layer From Background": stays unsupported.
+        let renamed = Descriptor::new("Lyr ").with("Nm  ", D::Text(UnicodeString::new("Base")));
+        let other = step("set", Descriptor::new("setd").with("null", rf(vec![bckg])).with("T   ", D::Descriptor(renamed)));
+        assert_eq!(crate::photoshop_cmds::atn_map::map_step(&other), Mapped::Unsupported);
+    }
+
+    /// Steps aimed at a smart object's filter mask are dropped (PhotoCraft can't edit one), up to the next channel or layer select.
+    #[test]
+    fn edits_aimed_at_the_smart_filter_mask_are_dropped() {
+        let fm = step("select", Descriptor::new("slct").with("null", rf(vec![chan("filterMask")])));
+        let blur = step("gaussianBlur", Descriptor::new("GsnB").with("Rds ", pxl(4.0)));
+        let composite = step("select", Descriptor::new("slct").with("null", rf(vec![chan("RGB ")])));
+        let before = step("gaussianBlur", Descriptor::new("GsnB").with("Rds ", pxl(1.0)));
+        let after = step("gaussianBlur", Descriptor::new("GsnB").with("Rds ", pxl(9.0)));
+        let (run, unsupported, names) = crate::photoshop_cmds::atn_map::map_action(&[before, fm.clone(), blur, composite, after, fm]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert_eq!(names.len(), 6);
+        let radii: Vec<f64> = run.iter().filter(|(id, _)| id == "filter.blur.gaussianBlur").filter_map(|(_, p)| p["radius"].as_f64()).collect();
+        assert_eq!(radii, vec![1.0, 9.0], "the blur between the two selects went to the mask");
     }
 
     #[test]

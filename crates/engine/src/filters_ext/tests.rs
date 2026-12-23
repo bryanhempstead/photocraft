@@ -221,6 +221,17 @@ fn params_map_to_algorithm_units() {
     );
 }
 
+/// The dialog's "none" (and a name the plug-in does not have) is no preset and no bias palette.
+#[test]
+fn dither_palette_names_none_means_none() {
+    let spec = |p: Value| dither_spec(&p);
+    let sp = spec(json!({"palettePreset": "none", "biasPalette": "none", "biasStrength": 50}));
+    assert!(sp.palette_preset.is_empty() && sp.bias_palette.is_empty());
+    let sp = spec(json!({"palettePreset": "Duo", "biasPalette": "warm", "indexDither": "diffusion", "resample": "smooth", "fade": false}));
+    assert_eq!((sp.palette_preset.as_str(), sp.bias_palette.as_str()), ("Duo", "warm"));
+    assert!(!sp.fade && sp.smooth_resample && sp.index_dither == algo::IndexDither::Diffusion);
+}
+
 fn paint_shaded_disc(s: &mut Session, size: i32) {
     s.edit("disc", |doc, active| {
         let surf = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();

@@ -122,8 +122,13 @@ fn dither_spec(p: &Value) -> algo::DitherSpec {
     }
     sp.out_levels = i(p, "levels", 2).clamp(2, 256) as u32;
     sp.amount = f(p, "amount", 100.0).clamp(0.0, 100.0);
-    sp.palette_preset = s(p, "palettePreset", "").to_string();
-    sp.bias_palette = s(p, "biasPalette", "").to_string();
+    // "none" is the dialog's word for no preset / no bias palette.
+    let named = |k: &str| match s(p, k, "") {
+        "none" => String::new(),
+        v => v.to_string(),
+    };
+    sp.palette_preset = named("palettePreset");
+    sp.bias_palette = named("biasPalette");
     sp.bias_strength = f(p, "biasStrength", 0.0).clamp(0.0, 100.0);
     sp.bias_screen = s(p, "biasStyle", "screen") != "plain";
     sp.fade = b(p, "fade", true);
@@ -145,26 +150,29 @@ fn dither_spec(p: &Value) -> algo::DitherSpec {
 /// `radius` and a 1-255 `threshold` are the names older PhotoCraft versions used).
 fn skin_spec(p: &Value) -> algo::SkinSpec {
     let mut sp = algo::SkinSpec::default();
-    sp.fine = f(p, "fine", sp.fine).clamp(0.0, 100.0);
-    sp.medium = f(p, "medium", sp.medium).clamp(0.0, 100.0);
-    sp.large = f(p, "large", sp.large).clamp(0.0, 100.0);
+    sp.fine = f(p, "fine", sp.fine).clamp(-20.0, 20.0);
+    sp.medium = f(p, "medium", sp.medium).clamp(-20.0, 20.0);
+    sp.large = f(p, "large", sp.large).clamp(-20.0, 20.0);
     let t = f(p, "threshold", sp.threshold);
-    sp.threshold = if t > 100.0 { t / 255.0 * 100.0 } else { t }.clamp(0.0, 100.0);
+    // Older callers sent 1-255 (or 0-100); the panel's range is 0-40.
+    sp.threshold = if t > 100.0 { t / 255.0 * 40.0 } else { t }.clamp(0.0, 40.0);
     sp.smoothing = f(p, "smoothing", f(p, "amount", sp.smoothing)).clamp(0.0, 100.0);
     sp.portrait_size = algo::PortraitSize::from_id(s(p, "portraitSize", "auto"));
     sp.mask = b(p, "mask", b(p, "skinOnly", sp.mask));
-    sp.mask_hue = f(p, "maskHue", sp.mask_hue).clamp(0.0, 100.0);
+    sp.mask_hue = f(p, "maskHue", sp.mask_hue).clamp(0.0, 200.0);
     sp.mask_sat = f(p, "maskSat", sp.mask_sat).clamp(0.0, 100.0);
     sp.mask_lum = f(p, "maskLum", sp.mask_lum).clamp(0.0, 100.0);
     sp.mask_latitude = f(p, "maskLatitude", f(p, "tolerance", sp.mask_latitude)).clamp(0.0, 100.0);
+    sp.mask_fuzz = f(p, "maskFuzz", sp.mask_fuzz).clamp(0.0, 100.0);
+    sp.mask_tone = f(p, "maskTone", sp.mask_tone).clamp(0.0, 100.0);
     sp.enhance = b(p, "enhance", sp.enhance);
     sp.use_mask = b(p, "useMask", sp.use_mask);
-    sp.sharpness = f(p, "sharpness", 0.0).clamp(0.0, 100.0);
-    sp.softness = f(p, "softness", 0.0).clamp(0.0, 100.0);
-    sp.warmth = f(p, "warmth", 0.0).clamp(-100.0, 100.0);
-    sp.tint = f(p, "tint", 0.0).clamp(-100.0, 100.0);
-    sp.brightness = f(p, "brightness", 0.0).clamp(-100.0, 100.0);
-    sp.contrast = f(p, "contrast", 0.0).clamp(-100.0, 100.0);
+    sp.sharpness = f(p, "sharpness", 0.0).clamp(0.0, 40.0);
+    sp.softness = f(p, "softness", 0.0).clamp(0.0, 40.0);
+    sp.warmth = f(p, "warmth", 0.0).clamp(-20.0, 20.0);
+    sp.tint = f(p, "tint", 0.0).clamp(-20.0, 20.0);
+    sp.brightness = f(p, "brightness", 0.0).clamp(-20.0, 20.0);
+    sp.contrast = f(p, "contrast", 0.0).clamp(-20.0, 20.0);
     sp.texture = f(p, "texture", 0.0).clamp(0.0, 100.0);
     sp.radius = p.get("radius").and_then(Value::as_f64).map(|v| (v as f32).clamp(1.0, 40.0));
     sp
@@ -678,13 +686,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "filter.pixelate.dither",
             "Dither…",
             ["Filter", "Pixelate"],
-            r##"{"algorithm":"floydSteinberg|jarvisJudiceNinke|stucki|burkes|atkinson|rowModulation|columnModulation|dispersedModulation|mediumModulation|heavyModulation|circuitModulation|tiltModulation|gridModulation|sierra|sierraTwoRow|sierraLite|skipNeighbours|skip1Neighbours|skip2Neighbours|matrix|knit|crossSquare|serpentine|rektBlock|variableHatch|bayer2|bayer4|bayer8|halftone|halftone225|halftone45|star|grid|verticalStitch|horizontalStitch|clock|cyber|biThread|bytewav|bitslash|mosaicHalftone|zModulation|diamondHalftone|squareHalftone|hBeamModulation|vBeamModulation|xeroxGrain|noise","mode":"tonal|grade","scale":1..25=4,"inputDpi":75..600=300,"tonalMapping":1..3=1,"highlights":0..170=85,"midtones":0..128=96,"shadows":0..78=78,"highlightColor":json,"midtoneColor":json,"shadowColor":json,"background":"black|white","knockout":bool,"levelsLow":0..255=0,"levelsMid":0..255=127,"levelsHigh":0..255=255,"lumaBlack":0..255=0,"lumaWhite":0..255=255,"sharpenStrength":0..200=1,"sharpenRadius":0..100=1,"noise":-25..50=0,"blur":0..50=0,"colorspace":"indexed|rgb|gray","indexedColors":2..64=8,"palette":json,"spread":0..100=100,"hue":-180..180=0,"saturation":-100..100=0,"invert":0..100=0,"amount":0..100=100,"palettePreset":"name of a palette preset of the installed DitherTone","biasPalette":"name of one of its bias palettes","biasStrength":0..100=0,"biasStyle":"screen|plain","fade":bool=true,"indexDither":"none|diffusion|pattern|noise","bleed":0..32=0,"offset":-20..20=0,"rounding":bool=false,"docDpi":number,"resample":"nearest|smooth"}"##
+            r##"{"algorithm":"floydSteinberg|jarvisJudiceNinke|stucki|burkes|atkinson|rowModulation|columnModulation|dispersedModulation|mediumModulation|heavyModulation|circuitModulation|tiltModulation|gridModulation|sierra|sierraTwoRow|sierraLite|skipNeighbours|skip1Neighbours|skip2Neighbours|matrix|knit|crossSquare|serpentine|rektBlock|variableHatch|bayer2|bayer4|bayer8|halftone|halftone225|halftone45|star|grid|verticalStitch|horizontalStitch|clock|cyber|biThread|bytewav|bitslash|mosaicHalftone|zModulation|diamondHalftone|squareHalftone|hBeamModulation|vBeamModulation|xeroxGrain|noise","mode":"tonal|grade","scale":1..25=4,"inputDpi":75..600=300,"tonalMapping":1..3=1,"highlights":0..170=85,"midtones":0..128=96,"shadows":0..78=78,"highlightColor":json,"midtoneColor":json,"shadowColor":json,"background":"black|white","knockout":bool,"levelsLow":0..255=0,"levelsMid":0..255=127,"levelsHigh":0..255=255,"lumaBlack":0..255=0,"lumaWhite":0..255=255,"sharpenStrength":0..200=1,"sharpenRadius":0..100=1,"noise":-25..50=0,"blur":0..50=0,"colorspace":"indexed|rgb|gray","indexedColors":2..64=8,"palette":json,"palettePreset":"none","indexDither":"none|diffusion|pattern|noise","biasPalette":"none","biasStyle":"screen|plain","biasStrength":0..100=0,"fade":bool=true,"spread":0..100=100,"hue":-180..180=0,"saturation":-100..100=0,"invert":0..100=0,"amount":0..100=100,"bleed":0..32=0,"offset":-20..20=0,"rounding":bool=false,"resample":"nearest|smooth","docDpi":json}"##
         ),
         cmd!(
             "filter.noise.skinSmoothing",
             "Skin Smoothing…",
             ["Filter", "Noise"],
-            r##"{"fine":0..100=0,"medium":0..100=6,"large":0..100=10,"threshold":0..100=20,"smoothing":0..100=100,"portraitSize":"auto|small|medium|large","mask":bool=true,"maskHue":0..100=98,"maskSat":0..100=26,"maskLum":0..100=50,"maskLatitude":0..100=86,"enhance":bool=true,"useMask":bool,"sharpness":0..100=0,"softness":0..100=0,"warmth":-100..100=0,"tint":-100..100=0,"brightness":-100..100=0,"contrast":-100..100=0,"texture":0..100=0}"##
+            r##"{"fine":-20..20=0,"medium":-20..20=6,"large":-20..20=10,"threshold":0..40=20,"smoothing":0..100=100,"portraitSize":"auto|small|medium|large","mask":bool=true,"maskHue":0..200=98,"maskSat":0..100=26,"maskLum":0..100=50,"maskLatitude":0..100=86,"maskFuzz":0..100=100,"maskTone":0..100=50,"enhance":bool=true,"useMask":bool,"sharpness":0..40=0,"softness":0..40=0,"warmth":-20..20=0,"tint":-20..20=0,"brightness":-20..20=0,"contrast":-20..20=0,"texture":0..100=0}"##
         ),
         cmd!("filter.pixelate.pointillize", "Pointillize…", ["Filter", "Pixelate"], r##"{"cellSize":3..300=5,"seed":u32=0,"background":json}"##),
         // Stylize

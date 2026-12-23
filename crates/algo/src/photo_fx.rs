@@ -12,7 +12,7 @@ pub(crate) use crate::dither_tone::dither;
 pub use crate::dither_tone::{Colorspace, DitherSpec, IndexDither};
 use crate::fxutil::{rgba, set_rgba, smoothstep};
 use crate::image::Image;
-use crate::other2::rgb_to_hsl;
+use crate::other2::{hsl_to_rgb, rgb_to_hsl};
 use crate::{Ctx, blur};
 
 /// Names of the palette presets of the installed DitherTone (empty when it is not installed).
@@ -53,26 +53,30 @@ impl PortraitSize {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SkinSpec {
-    /// Fine, medium and large detail smoothing, 0-100.
+    /// Fine, medium and large detail smoothing, -20..20 (negative brings the detail of that band back up).
     pub fine: f32,
     pub medium: f32,
     pub large: f32,
-    /// Smoothing threshold 0-100: how strong an edge must be to stay sharp.
+    /// Smoothing threshold 0-40: how strong an edge must be to stay sharp.
     pub threshold: f32,
     /// Overall smoothing 0-100.
     pub smoothing: f32,
     pub portrait_size: PortraitSize,
     /// Limit the work to skin colours.
     pub mask: bool,
-    /// The mask's centre colour (0-100 each: hue around the wheel, saturation, luminance) and latitude (0-100).
+    /// The mask's centre colour: hue 0-200 (100 is about 17 degrees; the slider spans about -25..59 degrees),
+    /// saturation and luminance 0-100, latitude 0-100, then the hue width ("fuzziness") and the luminance
+    /// width ("tonality"), 0-100.
     pub mask_hue: f32,
     pub mask_sat: f32,
     pub mask_lum: f32,
     pub mask_latitude: f32,
+    pub mask_fuzz: f32,
+    pub mask_tone: f32,
     /// Enhancements: on / off, and whether they follow the skin mask.
     pub enhance: bool,
     pub use_mask: bool,
-    /// Sharpness and softness 0-100; warmth, tint, brightness and contrast -100..100.
+    /// Sharpness and softness 0-40; warmth, tint, brightness and contrast -20..20.
     pub sharpness: f32,
     pub softness: f32,
     pub warmth: f32,
@@ -99,6 +103,8 @@ impl Default for SkinSpec {
             mask_sat: 26.0,
             mask_lum: 50.0,
             mask_latitude: 86.0,
+            mask_fuzz: 100.0,
+            mask_tone: 50.0,
             enhance: true,
             use_mask: false,
             sharpness: 0.0,
@@ -113,6 +119,12 @@ impl Default for SkinSpec {
     }
 }
 
+/// Portraiture's automatic "portrait size" (10-100) from the longer side of the picture in pixels:
+/// the bigger the picture, the bigger the face is assumed to be.
+pub fn auto_portrait_size(longer_side: u32) -> f32 {
+    ((longer_side as f32 - 1500.0) * 65.0 / 2500.0 + 10.0).clamp(10.0, 100.0)
+}
+
 impl SkinSpec {
     /// Blur radii of the fine, medium and large detail bands for a picture of this size.
     pub fn radii(&self, bounds: Rect) -> [i32; 3] {
@@ -120,37 +132,51 @@ impl SkinSpec {
             let m = r.clamp(1.0, 40.0);
             return [(m / 3.0).round().max(1.0) as i32, m.round() as i32, (m * 2.5).round().min(60.0) as i32];
         }
-        let size = ((bounds.width().max(1) as f32) * (bounds.height().max(1) as f32)).sqrt();
         let face = match self.portrait_size {
             PortraitSize::Small => 0.6,
             PortraitSize::Medium | PortraitSize::Auto => 1.0,
             PortraitSize::Large => 1.6,
         };
-        let k = (size / 1500.0).clamp(0.5, 6.0) * face;
+        // Portraiture's size value starts at 10 for a 1500 px picture; below that the face shrinks with the picture.
+        let longer = bounds.width().max(bounds.height()).max(1);
+        let k = if longer < 1500 { (longer as f32 / 1500.0).max(0.5) } else { (auto_portrait_size(longer) / 10.0).min(8.0) } * face;
         [(k).round().max(1.0) as i32, (3.0 * k).round().max(2.0) as i32, (8.0 * k).round().max(4.0) as i32]
     }
 }
 
+/// The mask's centre hue as a fraction of the wheel: the slider (0-200) is scaled by 76.8 sixty-five-thousandths of
+/// a turn and shifted down by 4608 of them, so 100 is about 17 degrees and the range is about -25..59 degrees.
+fn mask_centre_hue(slider: f32) -> f32 {
+    ((slider * 76.8 - 4608.0) / 65535.0).rem_euclid(1.0)
+}
+
 /// How skin-like an RGB colour (0-1) is, 0-1, for the mask of a spec: an HSL box around the mask's
-/// centre colour, wide with a high latitude, with a soft edge.
+/// centre colour, wide with a high latitude, with a soft edge. The hue width follows "fuzziness" and the
+/// luminance width follows "tonality" (both 100 = as wide as the latitude says; tonality 50 is Portraiture's usual).
 pub(crate) fn skin_mask(rgb: [f32; 3], s: &SkinSpec) -> f32 {
     let [h, sat, l] = rgb_to_hsl([rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0)]);
     let lat = (s.mask_latitude / 100.0).clamp(0.0, 1.0);
     let dh = {
-        let d = (h - s.mask_hue / 100.0).rem_euclid(1.0);
+        let d = (h - mask_centre_hue(s.mask_hue)).rem_euclid(1.0);
         d.min(1.0 - d)
     };
+    let hue_width = (s.mask_fuzz / 100.0).clamp(0.1, 1.0);
+    let lum_width = (0.5 + s.mask_tone / 100.0).clamp(0.5, 1.5);
+    // Saturation and luminance sliders are scaled to a 4096-step domain whose top is 3584 (7/8).
+    let (c_sat, c_lum) = ((s.mask_sat / 100.0 * 0.875).clamp(0.0, 1.0), (s.mask_lum / 100.0 * 0.875).clamp(0.0, 1.0));
     // A near-grey pixel has no hue to speak of: it passes the hue test.
-    let hue_term = if sat < 0.03 { 0.0 } else { dh / ((20.0 + 100.0 * lat) / 360.0) };
-    let sat_term = (sat - s.mask_sat / 100.0).abs() / (0.15 + 0.6 * lat);
-    let lum_term = (l - s.mask_lum / 100.0).abs() / (0.2 + 0.6 * lat);
+    let hue_term = if sat < 0.03 { 0.0 } else { dh / ((20.0 + 100.0 * lat) / 360.0 * hue_width) };
+    let sat_term = (sat - c_sat).abs() / (0.15 + 0.6 * lat);
+    let lum_term = (l - c_lum).abs() / ((0.2 + 0.6 * lat) * lum_width);
     let d = hue_term.max(sat_term).max(lum_term);
     (1.0 - smoothstep(0.7, 1.0, d)) * smoothstep(0.04, 0.12, l)
 }
 
-/// Removal share of a detail band for a slider value (0-100): gentle at the low end.
+/// Removal share of a detail band for a slider value (-20..20): gentle at the low end. A negative value
+/// has a negative share (the detail of that band comes back up).
 fn band_removal(v: f32) -> f32 {
-    (v / 100.0).clamp(0.0, 1.0).powf(0.75)
+    let t = (v / 20.0).clamp(-1.0, 1.0);
+    t.abs().powf(0.75).copysign(t)
 }
 
 /// An edge-preserving blur of a whole picture over `rect` (needs `img` to cover `rect` grown by `r`).
@@ -225,10 +251,11 @@ pub(crate) fn skin_smooth(src: &Image, out: Rect, ctx: &Ctx, s: &SkinSpec) -> Ve
         return res;
     }
     let [r1, r2, r3] = s.radii(ctx.bounds);
-    let thr = 2.0 + s.threshold.clamp(0.0, 100.0) * 0.6;
+    // Portraiture's threshold slider (0-40) is scaled by 1.6 inside the plug-in, onto a 0-255-ish edge scale.
+    let thr = (s.threshold.clamp(0.0, 40.0) * 1.6).max(2.0);
     let strength = (s.smoothing / 100.0).clamp(0.0, 1.0);
     let rem = [band_removal(s.fine), band_removal(s.medium), band_removal(s.large)];
-    let smoothing_on = strength > 0.0 && rem.iter().any(|r| *r > 0.0);
+    let smoothing_on = strength > 0.0 && rem.iter().any(|r| *r != 0.0);
     // Beyond the reference area there is nothing to read.
     let rect1 = out.inflate(r2 + r3).intersect(&src.rect);
     let rect2 = out.inflate(r3).intersect(&rect1);
@@ -278,7 +305,9 @@ pub(crate) fn skin_smooth(src: &Image, out: Rect, ctx: &Ctx, s: &SkinSpec) -> Ve
             let m = mask * strength;
             for c in 0..cc {
                 let (d1, d2, d3) = (orig[c] - p1[c], p1[c] - p2[c], p2[c] - p3[c]);
-                let smooth = p3[c] + (1.0 - rem[0]) * d1 + (1.0 - rem[1]) * d2 + (1.0 - rem[2]) * d3;
+                // A negative band value (-1..0) boosts that band's detail by up to half again.
+                let keep_of = |r: f32| if r >= 0.0 { 1.0 - r } else { 1.0 - 0.5 * r };
+                let smooth = p3[c] + keep_of(rem[0]) * d1 + keep_of(rem[1]) * d2 + keep_of(rem[2]) * d3;
                 let smooth = smooth + keep * (orig[c] - smooth);
                 px[c] = orig[c] + (smooth - orig[c]) * m;
             }
@@ -290,32 +319,69 @@ pub(crate) fn skin_smooth(src: &Image, out: Rect, ctx: &Ctx, s: &SkinSpec) -> Ve
     res
 }
 
+/// Brightness hump per unit of Portraiture's real brightness (slider x 4), in 65535ths, sampled at 17 luminances
+/// from 0 to the middle (1/32 steps). Symmetric about the middle.
+const BRIGHT_CURVE: [f32; 17] = [0.0, 17.8, 35.8, 54.0, 72.0, 89.9, 107.6, 125.1, 142.2, 158.8, 174.5, 189.0, 201.8, 212.4, 220.6, 225.7, 227.6];
+/// Contrast curve per unit of real contrast (slider x 12, negatives halved), same sampling (first half; the
+/// upper half is its mirror with the sign flipped): shadows go down and highlights up for a positive value.
+const CONTRAST_CURVE: [f32; 17] = [0.0, -7.0, -14.8, -23.0, -31.0, -38.4, -44.5, -49.0, -51.2, -50.7, -48.0, -43.0, -36.5, -28.6, -19.6, -10.0, 0.0];
+/// Hue shift per unit of real tint (slider x 2) at 16 hues around the wheel (red first), in 65535ths of a turn:
+/// positive and negative sides. Zero through cyan and blue.
+const TINT_POS: [f32; 16] = [34.3, 38.8, 62.0, 48.0, 37.1, 31.6, 31.8, 23.4, 5.9, 0.0, 0.0, 0.0, 0.0, 7.4, 25.4, 31.7];
+const TINT_NEG: [f32; 16] = [-39.1, -38.8, -62.0, -48.0, -38.7, -37.9, -32.3, -27.4, -10.6, 0.0, 0.0, 0.0, 0.0, -12.8, -28.6, -32.7];
+/// Saturation gain per unit of real warmth (slider x 2) at the same 16 hues, in 8192nds: saturation is
+/// multiplied by 1 + gain. Zero through cyan and blue; the negative side is about half the positive.
+const WARM_POS: [f32; 16] = [247.4, 268.1, 256.5, 367.3, 394.3, 294.4, 208.7, 162.8, 53.0, 0.0, 0.0, 0.0, 0.0, 64.7, 172.8, 206.4];
+const WARM_NEG: [f32; 16] = [-128.4, -134.0, -128.2, -183.6, -197.1, -147.2, -104.3, -81.4, -26.5, 0.0, 0.0, 0.0, 0.0, -32.3, -86.4, -104.2];
+
+/// Linear lookup into `t`, a table sampled evenly over `0..1` (`closed`: the last sample wraps to the first).
+fn sample(t: &[f32], x: f32, closed: bool) -> f32 {
+    let n = if closed { t.len() } else { t.len() - 1 };
+    let f = x.clamp(0.0, 1.0) * n as f32;
+    let i = (f.floor() as usize).min(n - 1);
+    let (a, b) = (t[i], t[(i + 1) % t.len()]);
+    a + (b - a) * (f - i as f32)
+}
+
+/// Portraiture's tone / colour step on one RGB colour: in HSL, hue shifted by tint (per hue), saturation scaled by
+/// warmth (per hue), luminance moved by the brightness and contrast curves. Sliders are the UI values (-20..20).
+fn tone_colour(c: [f32; 3], warmth: f32, tint: f32, brightness: f32, contrast: f32) -> [f32; 3] {
+    let [h, sat, l] = rgb_to_hsl([c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]);
+    let (real_t, real_w) = (tint * 2.0, warmth * 2.0);
+    let (real_b, real_c) = (brightness * 4.0, if contrast < 0.0 { contrast * 6.0 } else { contrast * 12.0 });
+    let tint_shape = if real_t >= 0.0 { &TINT_POS } else { &TINT_NEG };
+    let warm_shape = if real_w >= 0.0 { &WARM_POS } else { &WARM_NEG };
+    let h2 = (h + real_t.abs() * sample(tint_shape, h, true) / 65535.0).rem_euclid(1.0);
+    let s2 = (sat * (1.0 + real_w.abs() * sample(warm_shape, h, true) / 8192.0)).clamp(0.0, 1.0);
+    // Both luminance curves are sampled over the lower half of the range; the upper half mirrors it (contrast flips sign).
+    let half = 2.0 * l.min(1.0 - l);
+    let tone = real_b * sample(&BRIGHT_CURVE, half, false) + real_c * sample(&CONTRAST_CURVE, half, false) * if l <= 0.5 { 1.0 } else { -1.0 };
+    let l2 = (l + tone / 65535.0).clamp(0.0, 1.0);
+    hsl_to_rgb([h2, s2, l2])
+}
+
 /// Sharpness, softness, warmth, tint, brightness and contrast on one pixel, weighted by `wt`.
 fn enhance(px: &mut [f32], ctx: &Ctx, s: &SkinSpec, wt: f32, blur1: Option<&[f32]>, blur2: Option<&[f32]>, orig: &[f32]) {
     let mut c = rgba(ctx, px);
     let before = [c[0], c[1], c[2]];
     let cc = orig.len().min(3);
-    // Sharpness adds back the fine detail; softness pulls toward the medium blur.
+    // Sharpness adds back the fine detail; softness pulls toward the medium blur (approximate: the plug-in's
+    // blur widths are not recovered).
     if let (Some(p1), true) = (blur1, s.sharpness != 0.0) {
-        let k = s.sharpness / 100.0 * 1.5;
+        let k = s.sharpness / 40.0 * 1.5;
         for (v, (o, b)) in c.iter_mut().zip(orig.iter().zip(p1)).take(cc) {
             *v += k * (o - b);
         }
     }
     if let (Some(p2), true) = (blur2, s.softness != 0.0) {
-        let k = (s.softness / 100.0 * 0.6).clamp(0.0, 1.0);
+        let k = (s.softness / 40.0 * 0.6).clamp(0.0, 1.0);
         for (v, b) in c.iter_mut().zip(p2).take(cc) {
             *v += (b - *v) * k;
         }
     }
-    let warm = s.warmth / 100.0 * 0.12;
-    c[0] *= 1.0 + warm;
-    c[2] *= 1.0 - warm;
-    c[1] *= 1.0 - s.tint / 100.0 * 0.08;
-    for v in c.iter_mut().take(3) {
-        let b = s.brightness / 100.0 * 0.25 * 4.0 * v.clamp(0.0, 1.0) * (1.0 - v.clamp(0.0, 1.0));
-        *v = (*v + b - 0.5) * (1.0 + s.contrast / 100.0 * 0.6) + 0.5;
-        *v = v.clamp(0.0, 1.0);
+    if s.warmth != 0.0 || s.tint != 0.0 || s.brightness != 0.0 || s.contrast != 0.0 {
+        let t = tone_colour([c[0], c[1], c[2]], s.warmth, s.tint, s.brightness, s.contrast);
+        c[..3].copy_from_slice(&t);
     }
     for k in 0..3 {
         c[k] = before[k] + (c[k] - before[k]) * wt;
@@ -355,7 +421,7 @@ mod tests {
     }
 
     fn strong() -> SkinSpec {
-        SkinSpec { fine: 100.0, medium: 100.0, large: 100.0, radius: Some(4.0), ..SkinSpec::default() }
+        SkinSpec { fine: 20.0, medium: 20.0, large: 20.0, radius: Some(4.0), ..SkinSpec::default() }
     }
 
     #[test]
@@ -401,7 +467,7 @@ mod tests {
             }
         }
         let edge = |t: f32| {
-            let o = skin_smooth(&img, r, &ctx(r), &SkinSpec { threshold: t, ..strong() });
+            let o = skin_smooth(&img, r, &ctx(r), &SkinSpec { threshold: t / 2.5, ..strong() });
             (o[(10 * 40 + 19) * 3] - o[(10 * 40 + 20) * 3]).abs()
         };
         assert!(edge(0.0) > edge(100.0) - 1e-6, "a low threshold keeps the edge at least as hard: {} {}", edge(0.0), edge(100.0));
@@ -414,8 +480,9 @@ mod tests {
         let s = SkinSpec::default();
         assert!(skin_mask(skin, &s) > 0.9);
         assert!(skin_mask([0.1, 0.3, 0.8], &s) < 0.05);
-        let narrow = SkinSpec { mask_latitude: 5.0, mask_hue: 50.0, ..SkinSpec::default() };
-        assert!(skin_mask(skin, &narrow) < 0.1, "a mask centred on cyan with little latitude drops skin");
+        let narrow = SkinSpec { mask_latitude: 5.0, mask_hue: 0.0, ..SkinSpec::default() };
+        assert!(skin_mask(skin, &narrow) < 0.1, "a mask centred on red-pink with little latitude drops skin");
+        assert!((mask_centre_hue(100.0) * 360.0 - 16.9).abs() < 0.1, "slider 100 is about 17 degrees");
         let (r, img) = skin_and_blue();
         let off = SkinSpec { mask: false, ..strong() };
         let o = skin_smooth(&img, r, &ctx(r), &off);
@@ -427,22 +494,49 @@ mod tests {
         let (r, img) = skin_and_blue();
         let base = SkinSpec { fine: 0.0, medium: 0.0, large: 0.0, ..SkinSpec::default() };
         let at = |d: &[f32], x: usize, c: usize| d[(12 * 48 + x) * 3 + c];
-        let warm = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 100.0, ..base.clone() });
-        assert!(at(&warm, 10, 0) > at(&img.data, 10, 0) && at(&warm, 10, 2) < at(&img.data, 10, 2));
-        let bright = skin_smooth(&img, r, &ctx(r), &SkinSpec { brightness: 100.0, ..base.clone() });
+        let sat = |d: &[f32], x: usize| rgb_to_hsl([at(d, x, 0), at(d, x, 1), at(d, x, 2)])[1];
+        let warm = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 20.0, ..base.clone() });
+        assert!(sat(&warm, 10) > sat(&img.data, 10) + 0.05, "warmth raises the saturation of skin hues");
+        assert!((sat(&warm, 40) - sat(&img.data, 40)).abs() < 1e-4, "cyan-blue hues are untouched by warmth");
+        let cool = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: -20.0, ..base.clone() });
+        assert!(sat(&cool, 10) < sat(&img.data, 10), "negative warmth lowers it");
+        let bright = skin_smooth(&img, r, &ctx(r), &SkinSpec { brightness: 20.0, ..base.clone() });
         assert!(at(&bright, 10, 1) > at(&img.data, 10, 1));
-        let tint = skin_smooth(&img, r, &ctx(r), &SkinSpec { tint: 100.0, ..base.clone() });
-        assert!(at(&tint, 10, 1) < at(&img.data, 10, 1));
-        let contrast = skin_smooth(&img, r, &ctx(r), &SkinSpec { contrast: 100.0, ..base.clone() });
-        assert!(at(&contrast, 10, 0) > at(&img.data, 10, 0), "bright channels get brighter");
-        let sharp = skin_smooth(&img, r, &ctx(r), &SkinSpec { sharpness: 100.0, ..base.clone() });
+        let dark = skin_smooth(&img, r, &ctx(r), &SkinSpec { brightness: -20.0, ..base.clone() });
+        assert!(at(&dark, 10, 1) < at(&img.data, 10, 1));
+        let tint = skin_smooth(&img, r, &ctx(r), &SkinSpec { tint: 20.0, ..base.clone() });
+        let hue = |d: &[f32], x: usize| rgb_to_hsl([at(d, x, 0), at(d, x, 1), at(d, x, 2)])[0];
+        assert!(hue(&tint, 10) > hue(&img.data, 10) + 0.01, "tint turns the skin hue");
+        let contrast = skin_smooth(&img, r, &ctx(r), &SkinSpec { contrast: 20.0, ..base.clone() });
+        assert!(at(&contrast, 10, 0) > at(&img.data, 10, 0), "bright pixels get brighter");
+        let sharp = skin_smooth(&img, r, &ctx(r), &SkinSpec { sharpness: 40.0, ..base.clone() });
         assert!(var(&sharp, 6, 18) > var(&img.data, 6, 18));
-        let soft = skin_smooth(&img, r, &ctx(r), &SkinSpec { softness: 100.0, ..base.clone() });
+        let soft = skin_smooth(&img, r, &ctx(r), &SkinSpec { softness: 40.0, ..base.clone() });
         assert!(var(&soft, 6, 18) < var(&img.data, 6, 18));
-        let off = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 100.0, enhance: false, ..base.clone() });
+        let off = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 20.0, enhance: false, ..base.clone() });
         assert_eq!(off, img.data, "enhancements off");
-        let masked = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 100.0, use_mask: true, ..base });
-        assert!(at(&masked, 10, 0) > at(&img.data, 10, 0), "skin warmed");
+        let masked = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 20.0, tint: 20.0, use_mask: true, ..base });
+        assert!(sat(&masked, 10) > sat(&img.data, 10), "skin warmed");
         assert!((at(&masked, 40, 0) - at(&img.data, 40, 0)).abs() < 1e-6, "blue untouched with the skin mask");
+    }
+
+    #[test]
+    fn tone_curves_are_symmetric_and_zero_at_rest() {
+        let c = [0.5, 0.4, 0.3];
+        let same = tone_colour(c, 0.0, 0.0, 0.0, 0.0);
+        assert!(same.iter().zip(c).all(|(a, b)| (a - b).abs() < 1e-4), "no sliders, no change: {same:?}");
+        // Black and white stay put under brightness; contrast pushes the shadows down and the highlights up.
+        let black = tone_colour([0.0; 3], 0.0, 0.0, 20.0, 0.0);
+        assert!(black[0].abs() < 1e-4);
+        let (lo, hi) = (tone_colour([0.25; 3], 0.0, 0.0, 0.0, 20.0)[0], tone_colour([0.75; 3], 0.0, 0.0, 0.0, 20.0)[0]);
+        assert!(lo < 0.25 && hi > 0.75, "{lo} {hi}");
+        assert!(((0.25 - lo) - (hi - 0.75)).abs() < 1e-4, "contrast is anti-symmetric");
+    }
+
+    #[test]
+    fn auto_portrait_size_follows_the_picture() {
+        assert_eq!(auto_portrait_size(800), 10.0);
+        assert!((auto_portrait_size(4000) - 75.0).abs() < 1e-3);
+        assert_eq!(auto_portrait_size(9000), 100.0);
     }
 }
