@@ -28,6 +28,8 @@ fn samples() -> Vec<(Format, Vec<u8>)> {
         let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}: run `cargo xtask corpus --all`", p.display()));
         v.push((Format::Heif, bytes));
     }
+    v.push((Format::Jxl, include_bytes!("fixtures/rgb16-lossless.jxl").to_vec()));
+    v.push((Format::Jxl, include_bytes!("fixtures/rgb8-lossy-rotated.jxl").to_vec()));
     // Extra variants: interlaced PNG, ASCII PNM, CMYK JPEG.
     let img = synth(19, 13, ChannelLayout::Rgb, SampleType::U8, 1, 0.3);
     v.push((Format::Png, encode(&img, Format::Png, &EncodeOptions { png_interlaced: true, ..Default::default() }).unwrap()));
