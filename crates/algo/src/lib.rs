@@ -68,6 +68,7 @@ pub mod segment;
 pub mod selection;
 mod selection_blur;
 mod sharpen;
+mod skin_core;
 pub mod stack;
 mod stylize;
 mod stylize2;

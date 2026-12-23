@@ -1,19 +1,21 @@
 //! Photo-lab filters that stand in for Bryan's Photoshop plug-ins: the DitherTone-style dither
 //! (see [`crate::dither_tone`] and [`crate::dither_algos`]) and a Portraiture-style skin smoother
-//! (three detail bands smoothed by an edge-preserving blur, limited to a skin-colour mask, with
+//! (a detail pyramid smoothed band by band, see [`crate::skin_core`], limited to a skin-colour mask, with
 //! the enhancement controls on top).
 
 use photocraft_color::ColorMode;
 use photocraft_geom::Rect;
 use serde::{Deserialize, Serialize};
 
+use crate::Ctx;
 pub use crate::dither_algos::DitherAlgo;
 pub(crate) use crate::dither_tone::dither;
 pub use crate::dither_tone::{Colorspace, DitherSpec, IndexDither};
-use crate::fxutil::{rgba, set_rgba, smoothstep};
+use crate::fxutil::{rgba, set_rgba};
 use crate::image::Image;
 use crate::other2::{hsl_to_rgb, rgb_to_hsl};
-use crate::{Ctx, blur};
+use crate::skin_core;
+use rayon::prelude::*;
 
 /// Names of the palette presets of the installed DitherTone (empty when it is not installed).
 pub fn dither_palette_presets() -> Vec<String> {
@@ -66,7 +68,7 @@ pub struct SkinSpec {
     pub mask: bool,
     /// The mask's centre colour: hue 0-200 (100 is about 17 degrees; the slider spans about -25..59 degrees),
     /// saturation and luminance 0-100, latitude 0-100, then the hue width ("fuzziness") and the luminance
-    /// width ("tonality"), 0-100.
+    /// width ("tonality"), 0-100 (see [`skin_mask`] for how each one shapes the mask).
     pub mask_hue: f32,
     pub mask_sat: f32,
     pub mask_lum: f32,
@@ -144,32 +146,39 @@ impl SkinSpec {
     }
 }
 
-/// The mask's centre hue as a fraction of the wheel: the slider (0-200) is scaled by 76.8 sixty-five-thousandths of
-/// a turn and shifted down by 4608 of them, so 100 is about 17 degrees and the range is about -25..59 degrees.
-fn mask_centre_hue(slider: f32) -> f32 {
-    ((slider * 76.8 - 4608.0) / 65535.0).rem_euclid(1.0)
+/// A raised-cosine bump: 1 at `centre`, falling to 0 at `half_width` away (all in the same units).
+fn bump(dist: f32, half_width: f32) -> f32 {
+    if half_width <= 0.0 {
+        return 0.0;
+    }
+    let u = (dist.abs() / half_width).min(1.0);
+    0.5 * (1.0 + (std::f32::consts::PI * u).cos())
 }
 
-/// How skin-like an RGB colour (0-1) is, 0-1, for the mask of a spec: an HSL box around the mask's
-/// centre colour, wide with a high latitude, with a soft edge. The hue width follows "fuzziness" and the
-/// luminance width follows "tonality" (both 100 = as wide as the latitude says; tonality 50 is Portraiture's usual).
+/// How skin-like an RGB colour (0-1) is, 0-1: the minimum of three raised-cosine bumps, one over hue, one over
+/// saturation and one over luminance (HSL), as the plug-in's colour-range mask builds. The bump centres are the mask
+/// controls (hue: slider 0-200 scaled by 76.8 sixty-five-thousandths of a turn, less 4608 of them, so 100 is about
+/// 17 degrees; saturation and luminance: percent of the full range). The half-widths follow the latitude (a share of
+/// the full range): hue by latitude/50..latitude/5 as "fuzziness" goes 0..100, saturation twice the latitude,
+/// luminance the latitude times 1 + tonality. Those formulas and the bump shape were read back out of the
+/// plug-in's table builder; the slider-to-range scale of the saturation / luminance / latitude controls (percent of
+/// the full range) is inferred.
 pub(crate) fn skin_mask(rgb: [f32; 3], s: &SkinSpec) -> f32 {
     let [h, sat, l] = rgb_to_hsl([rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0)]);
-    let lat = (s.mask_latitude / 100.0).clamp(0.0, 1.0);
+    let full = 65535.0f32;
+    let lat = (s.mask_latitude.clamp(0.0, 100.0) / 100.0) * full;
+    let fuzz = s.mask_fuzz.clamp(0.0, 100.0) * 1.28;
+    let tone = s.mask_tone.clamp(0.0, 100.0) * 1.28;
+    let centre_hue = (s.mask_hue * 76.8 - 4608.0).rem_euclid(full);
     let dh = {
-        let d = (h - mask_centre_hue(s.mask_hue)).rem_euclid(1.0);
-        d.min(1.0 - d)
+        let d = (h * full - centre_hue).rem_euclid(full);
+        d.min(full - d)
     };
-    let hue_width = (s.mask_fuzz / 100.0).clamp(0.1, 1.0);
-    let lum_width = (0.5 + s.mask_tone / 100.0).clamp(0.5, 1.5);
-    // Saturation and luminance sliders are scaled to a 4096-step domain whose top is 3584 (7/8).
-    let (c_sat, c_lum) = ((s.mask_sat / 100.0 * 0.875).clamp(0.0, 1.0), (s.mask_lum / 100.0 * 0.875).clamp(0.0, 1.0));
-    // A near-grey pixel has no hue to speak of: it passes the hue test.
-    let hue_term = if sat < 0.03 { 0.0 } else { dh / ((20.0 + 100.0 * lat) / 360.0 * hue_width) };
-    let sat_term = (sat - c_sat).abs() / (0.15 + 0.6 * lat);
-    let lum_term = (l - c_lum).abs() / ((0.2 + 0.6 * lat) * lum_width);
-    let d = hue_term.max(sat_term).max(lum_term);
-    (1.0 - smoothstep(0.7, 1.0, d)) * smoothstep(0.04, 0.12, l)
+    let hue_half = (lat / 50.0 * (128.0 - fuzz) + lat / 5.0 * fuzz) / 128.0 * 1.08;
+    let hue = bump(dh, hue_half);
+    let sat_m = bump(sat * full - s.mask_sat.clamp(0.0, 100.0) / 100.0 * full, 2.06 * lat);
+    let lum_m = bump(l * full - s.mask_lum.clamp(0.0, 100.0) / 100.0 * full, lat * (1.0 + tone / 128.0));
+    hue.min(sat_m).min(lum_m)
 }
 
 /// Removal share of a detail band for a slider value (-20..20): gentle at the low end. A negative value
@@ -179,143 +188,87 @@ fn band_removal(v: f32) -> f32 {
     t.abs().powf(0.75).copysign(t)
 }
 
-/// An edge-preserving blur of a whole picture over `rect` (needs `img` to cover `rect` grown by `r`).
-/// A wide radius is run on a copy shrunk by whole blocks (so the window stays about 7 px across) and
-/// read back bilinearly: the blur is smooth anyway, and the cost stays flat as the picture grows.
-fn stage(img: &Image, rect: Rect, ctx: &Ctx, r: i32, thr: f32) -> Image {
-    const DIRECT: i32 = 3;
-    if r <= DIRECT {
-        return Image { rect, ch: img.ch, data: blur::surface(img, rect, ctx, r as f32, thr) };
+/// The colour of a pixel as RGB 0-1 whatever the document's mode (`p` holds the colour channels first).
+fn rgb_of(ctx: &Ctx, p: &[f32], n: usize) -> [f32; 3] {
+    if ctx.mode == ColorMode::Rgb && p.len() >= 3 {
+        return [p[0], p[1], p[2]];
     }
-    let f = (r + DIRECT - 1) / DIRECT;
-    let (n, fw, fh) = (img.ch, img.rect.width() as usize, img.rect.height() as usize);
-    let (sw, sh) = (fw.div_ceil(f as usize), fh.div_ceil(f as usize));
-    let mut small = Image::new(Rect { x0: 0, y0: 0, x1: sw as i32, y1: sh as i32 }, n);
-    for sy in 0..sh {
-        for sx in 0..sw {
-            let (x0, y0) = (sx * f as usize, sy * f as usize);
-            let (x1, y1) = ((x0 + f as usize).min(fw), (y0 + f as usize).min(fh));
-            let cnt = ((x1 - x0) * (y1 - y0)) as f32;
-            for c in 0..n {
-                let mut acc = 0.0;
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        acc += img.data[(y * fw + x) * n + c];
-                    }
-                }
-                small.data[(sy * sw + sx) * n + c] = acc / cnt;
-            }
-        }
+    let mut tmp = [0.0f32; 8];
+    let m = n.min(8);
+    for (t, v) in tmp.iter_mut().zip(p).take(m) {
+        *t = *v;
     }
-    let blurred = blur::surface(&small, small.rect, ctx, (r as f32 / f as f32).round(), thr);
-    // Joint bilateral read-back: each of the four nearest samples counts by how close its unblurred
-    // colour is to this pixel's own, so strong edges stay sharp in the wide bands.
-    let cc = if ctx.alpha { n.saturating_sub(1) } else { n };
-    let tt = (thr.max(1.0) / 255.0) * 2.5;
-    let idx = |x: i32, y: i32| ((y.clamp(0, sh as i32 - 1) as usize) * sw + x.clamp(0, sw as i32 - 1) as usize) * n;
-    let mut out = Image::new(rect, n);
-    let ow = rect.width() as usize;
-    for y in rect.y0..rect.y1 {
-        let gy = (y - img.rect.y0) as f32 / f as f32 - 0.5 + 0.5 / f as f32;
-        let (iy, ty) = (gy.floor() as i32, gy - gy.floor());
-        for x in rect.x0..rect.x1 {
-            let gx = (x - img.rect.x0) as f32 / f as f32 - 0.5 + 0.5 / f as f32;
-            let (ix, tx) = (gx.floor() as i32, gx - gx.floor());
-            let o = ((y - rect.y0) as usize * ow + (x - rect.x0) as usize) * n;
-            let own = img.px(x, y);
-            let (mut acc, mut wsum) = ([0.0f32; 5], 0.0f32);
-            for (dx, dy, bw) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
-                let i = idx(ix + dx, iy + dy);
-                let diff = (0..cc).map(|c| (own[c] - small.data[i + c]).abs()).fold(0.0f32, f32::max);
-                let w = bw * (1.0 - diff / tt).max(0.0) + bw * 1e-4;
-                for (c, a) in acc.iter_mut().enumerate().take(n) {
-                    *a += blurred[i + c] * w;
-                }
-                wsum += w;
-            }
-            for (c, a) in acc.iter().enumerate().take(n) {
-                out.data[o + c] = a / wsum.max(1e-9);
-            }
-        }
+    if ctx.alpha && m > 0 {
+        tmp[m - 1] = 1.0;
     }
-    out
+    let c = rgba(ctx, &tmp[..m]);
+    [c[0], c[1], c[2]]
 }
 
-/// Skin smoothing: three frequency bands (fine / medium / large detail, by repeated
-/// edge-preserving blurs) each kept in part, blended in through the skin mask; then the enhancements.
+/// Skin smoothing: the picture's detail bands (fine / medium / large, by a pyramid with edge-aware smoothing
+/// of each level's detail, see [`crate::skin_core`]) calmed through the skin mask; then the enhancements.
 pub(crate) fn skin_smooth(src: &Image, out: Rect, ctx: &Ctx, s: &SkinSpec) -> Vec<f32> {
     let n = src.ch;
     let cc = if ctx.alpha { n.saturating_sub(1) } else { n };
     let mut res = src.crop(out);
-    if n == 0 || out.is_empty() {
+    if n == 0 || out.is_empty() || cc == 0 {
         return res;
     }
-    let [r1, r2, r3] = s.radii(ctx.bounds);
-    // Portraiture's threshold slider (0-40) is scaled by 1.6 inside the plug-in, onto a 0-255-ish edge scale.
-    let thr = (s.threshold.clamp(0.0, 40.0) * 1.6).max(2.0);
+    let [_, r2, _] = s.radii(ctx.bounds);
+    let k = (r2 as f32 / 3.0).max(0.5);
     let strength = (s.smoothing / 100.0).clamp(0.0, 1.0);
     let rem = [band_removal(s.fine), band_removal(s.medium), band_removal(s.large)];
-    let smoothing_on = strength > 0.0 && rem.iter().any(|r| *r != 0.0);
-    // Beyond the reference area there is nothing to read.
-    let rect1 = out.inflate(r2 + r3).intersect(&src.rect);
-    let rect2 = out.inflate(r3).intersect(&rect1);
-    // b1 = src blurred r1 (over rect1), b2 = b1 blurred r2 (over rect2), b3 = b2 blurred r3 (over out).
-    let (b1, b2, b3) = if smoothing_on || s.enhance {
-        let b1 = stage(src, rect1, ctx, r1, thr);
-        let b2 = stage(&b1, rect2, ctx, r2, thr);
-        let b3 = stage(&b2, out, ctx, r3, thr);
-        (Some(b1), Some(b2), Some(b3))
+    let smoothing_on = strength > 0.0 && s.threshold > 0.0 && rem.iter().any(|r| *r != 0.0);
+    let enhancing = s.enhance && (s.sharpness != 0.0 || s.softness != 0.0 || s.warmth != 0.0 || s.tint != 0.0 || s.brightness != 0.0 || s.contrast != 0.0);
+    let soft_blur = s.enhance && (s.sharpness != 0.0 || s.softness != 0.0);
+    let masking = s.mask || (enhancing && s.use_mask);
+    let core = if smoothing_on || soft_blur || masking {
+        Some(skin_core::Core::run(src, cc, rem, s.threshold, if smoothing_on { strength } else { 0.0 }, k))
     } else {
-        (None, None, None)
+        None
     };
-    let rgb = ctx.mode == ColorMode::Rgb && cc >= 3;
+    let Some(core) = core else {
+        return res;
+    };
     let keep = (s.texture / 100.0).clamp(0.0, 1.0);
     let w = out.width() as usize;
-    let enhancing = s.enhance && (s.sharpness != 0.0 || s.softness != 0.0 || s.warmth != 0.0 || s.tint != 0.0 || s.brightness != 0.0 || s.contrast != 0.0);
-    for (i, px) in res.chunks_exact_mut(n).enumerate() {
-        if ctx.alpha && px[n - 1] <= 0.0 {
-            continue;
-        }
-        let (x, y) = (out.x0 + (i % w) as i32, out.y0 + (i / w) as i32);
-        let orig: Vec<f32> = px[..cc].to_vec();
-        let (mut mask, mut enh_w) = (1.0f32, 1.0f32);
-        if s.mask || (enhancing && s.use_mask) {
-            let c = if let Some(b) = &b1 {
-                let p = b.px(x, y);
-                if rgb {
-                    [p[0], p[1], p[2]]
-                } else {
-                    let c = rgba(ctx, p);
-                    [c[0], c[1], c[2]]
+    let cm = cc.min(skin_core::MAXC);
+    res.par_chunks_mut(w * n).enumerate().for_each(|(row, line)| {
+        let y = (out.y0 - src.rect.y0) as usize + row;
+        for (col, px) in line.chunks_exact_mut(n).enumerate() {
+            if ctx.alpha && px[n - 1] <= 0.0 {
+                continue;
+            }
+            let x = (out.x0 - src.rect.x0) as usize + col;
+            let orig: [f32; skin_core::MAXC] = std::array::from_fn(|c| if c < cm { px[c] } else { 0.0 });
+            let mut soft1 = [0.0f32; skin_core::MAXC];
+            core.blurred(1, x, y, &mut soft1);
+            let (mut mask, mut enh_w) = (1.0f32, 1.0f32);
+            if masking {
+                let m = skin_mask(rgb_of(ctx, &soft1[..cm], n), s);
+                if s.mask {
+                    mask = m;
                 }
-            } else {
-                let c = rgba(ctx, px);
-                [c[0], c[1], c[2]]
-            };
-            let m = skin_mask(c, s);
-            if s.mask {
-                mask = m;
+                if s.use_mask {
+                    enh_w = m;
+                }
             }
-            if s.use_mask {
-                enh_w = m;
+            if smoothing_on {
+                let sm = core.smoothed(x, y);
+                for c in 0..cm {
+                    let smooth = sm[c] + keep * (orig[c] - sm[c]);
+                    px[c] = orig[c] + (smooth - orig[c]) * mask;
+                }
             }
-        }
-        if smoothing_on && let (Some(b1), Some(b2), Some(b3)) = (&b1, &b2, &b3) {
-            let (p1, p2, p3) = (b1.px(x, y), b2.px(x, y), b3.px(x, y));
-            let m = mask * strength;
-            for c in 0..cc {
-                let (d1, d2, d3) = (orig[c] - p1[c], p1[c] - p2[c], p2[c] - p3[c]);
-                // A negative band value (-1..0) boosts that band's detail by up to half again.
-                let keep_of = |r: f32| if r >= 0.0 { 1.0 - r } else { 1.0 - 0.5 * r };
-                let smooth = p3[c] + keep_of(rem[0]) * d1 + keep_of(rem[1]) * d2 + keep_of(rem[2]) * d3;
-                let smooth = smooth + keep * (orig[c] - smooth);
-                px[c] = orig[c] + (smooth - orig[c]) * m;
+            if enhancing && enh_w > 0.0 {
+                let mut soft2 = [0.0f32; skin_core::MAXC];
+                if soft_blur {
+                    core.blurred(2, x, y, &mut soft2);
+                }
+                enhance(px, ctx, s, enh_w, Some(&soft1[..cm]), Some(&soft2[..cm]), &orig[..cm]);
             }
         }
-        if enhancing && enh_w > 0.0 {
-            enhance(px, ctx, s, enh_w, b1.as_ref().map(|b| b.px(x, y)), b2.as_ref().map(|b| b.px(x, y)), &orig);
-        }
-    }
+    });
     res
 }
 
@@ -414,6 +367,24 @@ mod tests {
         (r, img)
     }
 
+    /// A 192 x 96 picture: skin on the left, blue on the right, pixel noise plus a slow wave.
+    fn skin_big() -> (Rect, Image) {
+        let r = Rect::new(0, 0, 192, 96);
+        let mut img = Image::new(r, 3);
+        for y in 0..96 {
+            for x in 0..192 {
+                let wave = 0.03 * ((x as f32 / 6.0).sin() * (y as f32 / 6.0).sin());
+                let noise = (hash01(x, y, 0, 3) - 0.5) * 0.06 + wave;
+                let base = if x < 96 { [0.85, 0.62, 0.52] } else { [0.1, 0.3, 0.8] };
+                let i = (y as usize * 192 + x as usize) * 3;
+                for (c, b) in base.iter().enumerate() {
+                    img.data[i + c] = b + noise;
+                }
+            }
+        }
+        (r, img)
+    }
+
     fn var(d: &[f32], x0: usize, x1: usize) -> f32 {
         let v: Vec<f32> = (6..18usize).flat_map(|y| (x0..x1).map(move |x| (y * 48 + x) * 3)).map(|i| d[i]).collect();
         let m = v.iter().sum::<f32>() / v.len() as f32;
@@ -447,9 +418,20 @@ mod tests {
         assert_eq!(skin_smooth(&img, r, &ctx(r), &none), img.data, "all bands at 0 do nothing");
         let v = |s: &SkinSpec| var(&skin_smooth(&img, r, &ctx(r), s), 6, 18);
         let only_fine = SkinSpec { medium: 0.0, large: 0.0, ..strong() };
-        let only_large = SkinSpec { fine: 0.0, medium: 0.0, ..strong() };
         assert!(v(&only_fine) < var(&img.data, 6, 18), "fine band");
-        assert!(v(&only_large) < var(&img.data, 6, 18), "large band");
+        // The large band needs a bigger picture (more pyramid levels) and some large-scale texture.
+        let (br, big) = skin_big();
+        let region = |d: &[f32]| {
+            let v: Vec<f32> = (20..70usize).flat_map(|y| (20..90usize).map(move |x| (y * 192 + x) * 3)).map(|i| d[i]).collect();
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            v.iter().map(|a| (a - m) * (a - m)).sum::<f32>() / v.len() as f32
+        };
+        let base_big = SkinSpec { fine: 0.0, medium: 0.0, large: 0.0, radius: Some(2.0), ..SkinSpec::default() };
+        let only_large = SkinSpec { large: 20.0, ..base_big.clone() };
+        let big_out = skin_smooth(&big, br, &ctx(br), &only_large);
+        assert!(region(&big_out) < region(&big.data) * 0.97, "large band: {} vs {}", region(&big_out), region(&big.data));
+        let fine_only_big = skin_smooth(&big, br, &ctx(br), &SkinSpec { fine: 20.0, ..base_big });
+        assert!(region(&fine_only_big) < region(&big.data), "fine band on the big picture");
         let half = SkinSpec { smoothing: 50.0, ..strong() };
         assert!(v(&half) > v(&strong()) && v(&half) < var(&img.data, 6, 18), "smoothing strength");
         let keep = SkinSpec { texture: 100.0, ..strong() };
@@ -482,7 +464,15 @@ mod tests {
         assert!(skin_mask([0.1, 0.3, 0.8], &s) < 0.05);
         let narrow = SkinSpec { mask_latitude: 5.0, mask_hue: 0.0, ..SkinSpec::default() };
         assert!(skin_mask(skin, &narrow) < 0.1, "a mask centred on red-pink with little latitude drops skin");
-        assert!((mask_centre_hue(100.0) * 360.0 - 16.9).abs() < 0.1, "slider 100 is about 17 degrees");
+        // Slider 100 is about 17 degrees: a colour at that hue sits at the top of the hue bump.
+        let at_17 = hsl_to_rgb([16.9 / 360.0, 0.5, 0.5]);
+        assert!(skin_mask(at_17, &SkinSpec { mask_fuzz: 0.0, mask_latitude: 40.0, ..SkinSpec::default() }) > 0.6);
+        // Fuzziness 0 makes the hue window much narrower than fuzziness 100.
+        let off_hue = hsl_to_rgb([36.0 / 360.0, 0.5, 0.5]);
+        let (tight, loose) = (SkinSpec { mask_fuzz: 0.0, ..SkinSpec::default() }, SkinSpec::default());
+        assert!(skin_mask(off_hue, &tight) < skin_mask(off_hue, &loose));
+        assert!(skin_mask(off_hue, &tight) < 0.05, "{}", skin_mask(off_hue, &tight));
+        assert_eq!(skin_mask(skin, &SkinSpec { mask_latitude: 0.0, ..SkinSpec::default() }), 0.0, "latitude 0 selects nothing");
         let (r, img) = skin_and_blue();
         let off = SkinSpec { mask: false, ..strong() };
         let o = skin_smooth(&img, r, &ctx(r), &off);
@@ -518,6 +508,46 @@ mod tests {
         let masked = skin_smooth(&img, r, &ctx(r), &SkinSpec { warmth: 20.0, tint: 20.0, use_mask: true, ..base });
         assert!(sat(&masked, 10) > sat(&img.data, 10), "skin warmed");
         assert!((at(&masked, 40, 0) - at(&img.data, 40, 0)).abs() < 1e-6, "blue untouched with the skin mask");
+    }
+
+    #[test]
+    fn flat_areas_are_unchanged_and_the_result_is_repeatable() {
+        let r = Rect::new(0, 0, 64, 40);
+        let mut flat = Image::new(r, 3);
+        for px in flat.data.chunks_mut(3) {
+            px.copy_from_slice(&[0.85, 0.62, 0.52]);
+        }
+        let o = skin_smooth(&flat, r, &ctx(r), &strong());
+        assert!(o.iter().zip(&flat.data).all(|(a, b)| (a - b).abs() < 1e-5), "a flat picture does not move");
+        let (r2, img) = skin_and_blue();
+        let a = skin_smooth(&img, r2, &ctx(r2), &SkinSpec::default());
+        assert_eq!(a, skin_smooth(&img, r2, &ctx(r2), &SkinSpec::default()), "same input, same output");
+    }
+
+    #[test]
+    fn negative_band_values_bring_detail_back() {
+        let (r, img) = skin_and_blue();
+        let up = skin_smooth(&img, r, &ctx(r), &SkinSpec { fine: -20.0, medium: -20.0, large: -20.0, radius: Some(4.0), ..SkinSpec::default() });
+        assert!(var(&up, 6, 18) > var(&img.data, 6, 18) * 1.1, "negative bands raise the detail");
+    }
+
+    #[test]
+    fn a_large_picture_runs_in_seconds() {
+        const SIDE: i32 = 6000;
+        // 36 MP.
+        let r = Rect::new(0, 0, SIDE, SIDE);
+        let mut img = Image::new(r, 3);
+        for (i, px) in img.data.chunks_mut(3).enumerate() {
+            let (x, y) = ((i % SIDE as usize) as i32, (i / SIDE as usize) as i32);
+            let n = (hash01(x, y, 0, 3) - 0.5) * 0.06;
+            px.copy_from_slice(&[0.85 + n, 0.62 + n, 0.52 + n]);
+        }
+        let t = std::time::Instant::now();
+        let o = skin_smooth(&img, r, &ctx(r), &SkinSpec::default());
+        let secs = t.elapsed().as_secs_f32();
+        assert_eq!(o.len(), img.data.len());
+        eprintln!("36 MP took {secs} s");
+        assert!(secs < 20.0, "36 MP took {secs} s");
     }
 
     #[test]
