@@ -1077,6 +1077,26 @@ fn section_fields(ui: &mut egui::Ui, section: &str, obj: &mut Map<String, Value>
                     });
                     obj.insert(k, Value::Array(items));
                 }
+                // The formats File › Export › Quick Export… lists.
+                Value::Array(items) if k == "quickFormats" => {
+                    ui.label(RichText::new(tl!("Quick Export list")).color(t.text_dim));
+                    let mut picked: Vec<String> = items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+                    egui::Grid::new("pref-quick-formats").num_columns(3).spacing([24.0, 10.0]).show(ui, |ui| {
+                        for (i, (ext, name)) in photocraft_engine::quick_save::FORMATS.iter().enumerate() {
+                            let mut on = picked.iter().any(|p| p == ext);
+                            if crate::widgets::checkbox(ui, &mut on, name).changed() {
+                                picked.retain(|p| p != ext);
+                                if on {
+                                    picked.push(ext.to_string());
+                                }
+                            }
+                            if i % 3 == 2 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                    obj.insert(k, json!(picked));
+                }
                 Value::Array(items) => {
                     ui.label(RichText::new(tl!(&label)).color(t.text_dim));
                     ui.label(RichText::new(crate::i18n::trn(lang, items.len() as u64, "{n} item", "{n} items")).color(t.text_faint));

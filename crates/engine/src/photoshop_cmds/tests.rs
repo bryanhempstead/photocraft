@@ -324,3 +324,15 @@ fn keymap_file_round_trips_and_ignores_junk() {
     crate::prefs::merge_keymap(&mut not_obj, &km);
     assert!(not_obj.is_object());
 }
+
+/// Photoshop's stock Merge Visible key is Quick Export here: an import must not take it away.
+#[test]
+fn kys_import_keeps_the_quick_export_key() {
+    let x = kys_sample().replace(
+        "</photoshop-keyboard-shortcuts>",
+        "<command kind=\"static\" id=\"1139\" name=\"Merge Visible\"><shortcut>Shift+Cmd+E</shortcut></command></photoshop-keyboard-shortcuts>",
+    );
+    let plan = plan_keys(&kys::parse(&x).unwrap());
+    assert!(!plan.set.contains_key("layer.mergeVisible"));
+    assert!(plan.reset.contains(&"layer.mergeVisible".to_string()));
+}

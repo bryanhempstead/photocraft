@@ -69,7 +69,11 @@ pub fn plan_keys(f: &kys::KysFile) -> KeyPlan {
     let norm = |d: Option<&str>| d.and_then(normalize_shortcut).unwrap_or_default();
     let mut take = |plan: &mut KeyPlan, id: &'static str, def: Option<&str>, keys: &[String]| {
         seen.insert(id);
-        let main = keys.first().cloned().unwrap_or_default();
+        let mut main = keys.first().cloned().unwrap_or_default();
+        // Cmd+Shift+E is Quick Export here: Photoshop's stock key for Merge Visible must not take it.
+        if id == "layer.mergeVisible" && main == "Cmd+Shift+E" {
+            main.clear();
+        }
         if main != norm(def) {
             plan.set.insert(id.to_string(), main.clone());
         } else {

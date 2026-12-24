@@ -23,7 +23,7 @@ pub enum Format {
     Avif,
     /// HEIF/HEIC (HEVC-coded): read-only; see [`ASYMMETRIC_EXCEPTIONS`].
     Heif,
-    /// JPEG XL: read-only; see [`ASYMMETRIC_EXCEPTIONS`].
+    /// JPEG XL: written only with the `jxl` feature; see [`ASYMMETRIC_EXCEPTIONS`].
     Jxl,
 }
 
@@ -70,8 +70,9 @@ pub const ASYMMETRIC_EXCEPTIONS: &[(Format, &str)] = &[
     ),
     (
         Format::Jxl,
-        "JPEG XL decode uses jxl-oxide (pure Rust); there is no mature pure-Rust encoder with lossy, ICC \
-         and metadata support (libjxl is C++), so write stays unsupported.",
+        "JPEG XL decode uses jxl-oxide (pure Rust). Encoding uses libjxl (C++, statically linked) behind \
+         the non-default `jxl` feature, which official native builds enable; without it (and on wasm) \
+         write stays unsupported.",
     ),
 ];
 
@@ -220,7 +221,7 @@ pub fn caps(format: Format) -> FormatCaps {
             FormatCaps { read: cfg!(feature = "heif"), write: false, depths: &[S::U8, S::U16], icc: true, exif: true, xmp: true, lossy: true, ..base }
         }
         Format::Jxl => FormatCaps {
-            write: false,
+            write: cfg!(all(feature = "jxl", not(target_arch = "wasm32"))),
             depths: &[S::U8, S::U16, S::F32],
             layouts: RGB_GRAY,
             icc: true,

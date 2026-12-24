@@ -130,6 +130,91 @@ pub fn read(exif: &[u8]) -> CameraInfo {
     info
 }
 
+/// The camera data of a TIFF-structured file (TIFF, DNG, CR2, NEF, ARW, …) as a standalone EXIF
+/// payload in the file's own byte order: descriptive IFD0 tags, the Exif IFD (without the
+/// maker's private notes, whose offsets only work in the original file) and GPS. `None` when the
+/// file isn't TIFF-structured or holds none of them.
+pub fn extract(file: &[u8]) -> Option<Vec<u8>> {
+    let le = match file.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let t = Tiff { b: file, le };
+    let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    let u32b = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    // Description, make, model, software, date, artist, copyright.
+    const IFD0: [u16; 7] = [0x010E, 0x010F, 0x0110, 0x0131, 0x0132, 0x013B, 0x8298];
+    type Entry = (u16, u16, u32, Vec<u8>);
+    let read = |off: usize, keep: &dyn Fn(u16) -> bool| -> Vec<Entry> {
+        let mut v = Vec::new();
+        for (tag, typ, count, field) in t.ifd(off) {
+            let unit = match typ {
+                1 | 2 | 6 | 7 => 1usize,
+                3 | 8 => 2,
+                4 | 9 | 11 => 4,
+                5 | 10 | 12 => 8,
+                _ => continue,
+            };
+            let Some(len) = unit.checked_mul(count as usize).filter(|n| *n <= 1 << 16 && keep(tag)) else { continue };
+            let at = if len <= 4 { Some(field) } else { t.u32(field).map(|o| o as usize) };
+            let bytes = at.and_then(|a| file.get(a..a.checked_add(len)?));
+            if let Some(b) = bytes {
+                v.push((tag, typ, count, b.to_vec()));
+            }
+        }
+        v
+    };
+    let ifd0 = t.u32(4)? as usize;
+    let sub = |tag: u16| t.ifd(ifd0).into_iter().find(|e| e.0 == tag).and_then(|e| t.u32(e.3)).map(|o| o as usize);
+    let mut main = read(ifd0, &|tag| IFD0.contains(&tag));
+    // Not the maker note, nor the interoperability pointer.
+    let exif = sub(0x8769).map(|o| read(o, &|tag| !matches!(tag, 0x927C | 0xA005))).unwrap_or_default();
+    let gps = sub(0x8825).map(|o| read(o, &|_| true)).unwrap_or_default();
+    if main.is_empty() && exif.is_empty() && gps.is_empty() {
+        return None;
+    }
+    let size = |v: &[Entry]| 6 + v.iter().map(|e| 12 + if e.3.len() > 4 { e.3.len().next_multiple_of(2) } else { 0 }).sum::<usize>();
+    let pointers = usize::from(!exif.is_empty()) + usize::from(!gps.is_empty());
+    let exif_at = 8 + size(&main) + 12 * pointers;
+    let gps_at = exif_at + if exif.is_empty() { 0 } else { size(&exif) };
+    if !exif.is_empty() {
+        main.push((0x8769, 4, 1, u32b(exif_at as u32).to_vec()));
+    }
+    if !gps.is_empty() {
+        main.push((0x8825, 4, 1, u32b(gps_at as u32).to_vec()));
+    }
+    let mut out = file[..2].to_vec();
+    out.extend(u16b(42));
+    out.extend(u32b(8));
+    for mut v in [main, exif, gps] {
+        if v.is_empty() {
+            continue;
+        }
+        v.sort_by_key(|e| e.0);
+        let mut data_at = out.len() + 6 + 12 * v.len();
+        let mut data = Vec::new();
+        out.extend(u16b(v.len() as u16));
+        for (tag, typ, count, mut b) in v {
+            out.extend(u16b(tag));
+            out.extend(u16b(typ));
+            out.extend(u32b(count));
+            if b.len() <= 4 {
+                b.resize(4, 0);
+                out.extend(b);
+            } else {
+                b.resize(b.len().next_multiple_of(2), 0);
+                out.extend(u32b(data_at as u32));
+                data_at += b.len();
+                data.extend(b);
+            }
+        }
+        out.extend(u32b(0));
+        out.extend(data);
+    }
+    Some(out)
+}
+
 /// Builds a little-endian EXIF payload (used by tests and by synthetic fixtures).
 pub fn build(info: &CameraInfo) -> Vec<u8> {
     // IFD0: Make, Model, ExifIFD pointer; Exif IFD: the rest. Data area after the IFDs.

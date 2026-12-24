@@ -132,6 +132,22 @@ pub fn decode_deep_exr(bytes: &[u8], limits: &Limits) -> Result<DeepImage, Codec
     codecs::deep_exr::decode_deep(&meta, bytes, limits)
 }
 
+/// The EXIF and XMP of an encoded file. JPEG and JPEG XL are read without decoding the picture;
+/// other formats are decoded. `None` when the file can't be read or carries neither.
+pub fn read_metadata(bytes: &[u8]) -> Option<Metadata> {
+    let meta = match detect(bytes)? {
+        Format::Jpeg => {
+            let m = jpeg::scan_metadata(bytes);
+            Metadata { exif: m.exif, xmp: m.xmp, ..Default::default() }
+        }
+        Format::Jxl => jxl::metadata(bytes)?,
+        _ => decode(bytes).ok()?.meta,
+    };
+    let exif = meta.exif.map(|e| upright_exif(&e).into_owned());
+    let xmp = meta.xmp.map(|x| upright_xmp(&x).into_owned());
+    (exif.is_some() || xmp.is_some()).then(|| Metadata { exif, xmp, ..Default::default() })
+}
+
 /// Encode `image` as `format`. Conversions follow the same plan that
 /// [`fidelity_warnings_with`] reports; fatal conditions (unsupported
 /// format, oversize image) return an error.
@@ -155,7 +171,11 @@ pub fn encode(image: &Image, format: Format, opts: &EncodeOptions) -> Result<Vec
         Format::WebP => webp::encode(image, plan, opts),
         Format::Pnm => pnm::encode(image, plan, opts),
         Format::OpenExr => exr::encode(image, plan, opts),
-        Format::Heif | Format::Jxl => Err(CodecError::unsupported(format, "encoding is not available in this build")),
+        #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+        Format::Jxl => jxl::encode(image, plan, opts),
+        #[cfg(not(all(feature = "jxl", not(target_arch = "wasm32"))))]
+        Format::Jxl => Err(CodecError::unsupported(format, "encoding is not available in this build")),
+        Format::Heif => Err(CodecError::unsupported(format, "encoding is not available in this build")),
         Format::Gif | Format::Bmp | Format::Tga | Format::Ico | Format::Qoi | Format::Hdr | Format::Avif => via_image::encode(format, image, plan, opts),
     }
 }

@@ -102,7 +102,11 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 800.0
             } else if about_tabs {
                 700.0
-            } else if d.kind == DialogKind::LayerStyle || d.fields.contains_key("__export") || crate::color_picker_ui::owns(&d.fields) {
+            } else if d.kind == DialogKind::LayerStyle
+                || d.fields.contains_key("__export")
+                || crate::quick_save_ui::owns(&d.fields)
+                || crate::color_picker_ui::owns(&d.fields)
+            {
                 600.0
             } else {
                 440.0
@@ -169,6 +173,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 DialogKind::Command if crate::color_picker_ui::owns(&fields) => crate::color_picker_ui::body(ui, &mut fields),
                 DialogKind::Command if crate::color_range_ui::owns(&fields) => crate::color_range_ui::body(app, ui, &mut fields),
                 DialogKind::Command if crate::prefs_ui::owns(&fields) => crate::prefs_ui::body(app, ui, &mut fields),
+                DialogKind::Command if crate::quick_save_ui::owns(&fields) => crate::quick_save_ui::body(app, ui, &mut fields),
                 DialogKind::Command if fields.contains_key("__export") => crate::export_dialog::body(app, ui, &mut fields),
                 DialogKind::Command if fields.contains_key("__sizing") => crate::sizing::body(ui, &mut fields),
                 DialogKind::Command if crate::adjust_dialog::owns(&fields) => crate::adjust_dialog::body(app, ui, &mut fields),
@@ -198,7 +203,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 } else {
                     let ok_label = if d.kind == DialogKind::NewDocument {
                         tl!("Create")
-                    } else if d.fields.contains_key("__export") {
+                    } else if d.fields.contains_key("__export") || crate::quick_save_ui::owns(&d.fields) {
                         tl!("Export")
                     } else {
                         crate::file_ui::ok_label(&d.fields).unwrap_or(tl!("OK"))
@@ -310,6 +315,7 @@ pub fn confirm(app: &mut PhotocraftApp, id: u64) -> Result<Value, String> {
         DialogKind::Command if crate::color_picker_ui::owns(&d.fields) => crate::color_picker_ui::confirm(app, &d.fields),
         DialogKind::Command if crate::color_range_ui::owns(&d.fields) => crate::color_range_ui::confirm(app, &d.fields),
         DialogKind::Command if crate::prefs_ui::owns(&d.fields) => crate::prefs_ui::confirm(app, &d.fields),
+        DialogKind::Command if crate::quick_save_ui::owns(&d.fields) => crate::quick_save_ui::confirm(app, &d.fields),
         DialogKind::Command if d.fields.contains_key("__export") => crate::export_dialog::confirm(app, &d.fields),
         DialogKind::Command => {
             app.filter_preview = None;

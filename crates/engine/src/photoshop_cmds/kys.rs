@@ -213,7 +213,7 @@ pub const STATIC: &[(u32, &str, Option<&str>)] = &[
     (1114, "layer.hideLayers", Some("Cmd+,")),
     (1115, "select.selectAndMask", Some("Cmd+Alt+R")),
     (1137, "file.fileInfo", Some("Cmd+Alt+Shift+I")),
-    (1139, "layer.mergeVisible", Some("Cmd+Shift+E")),
+    (1139, "layer.mergeVisible", None),
     (1154, "edit.fade", Some("Cmd+Shift+F")),
     (1157, "image.revealAll", None),
     (1166, "layer.mergeLayers", Some("Cmd+E")),

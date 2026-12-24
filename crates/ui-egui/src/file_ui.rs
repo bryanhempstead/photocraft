@@ -208,7 +208,7 @@ pub fn open_web(app: &mut PhotocraftApp) -> u64 {
         ("optimized", json!(true)),
         ("embedIcc", json!(false)),
         ("convertToSrgb", json!(true)),
-        ("metadata", json!("copyright")),
+        ("metadata", json!("all")),
         ("percent", json!(100.0)),
         ("webSnap", json!(0)),
     ] {
@@ -277,9 +277,18 @@ fn web_pane(app: &PhotocraftApp, ui: &mut egui::Ui, size: egui::Vec2, p: Option<
         None => {
             let (rgba, info) = match p {
                 None => (px.iter().flat_map(|q| q.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect::<Vec<u8>>(), None),
-                Some(p) => match WebSettings::from_params(p, "preview")
-                    .and_then(|st| web_cmds::optimize(&px, w as usize, photocraft_geom::Rect::new(0, 0, w as i32, h as i32), &st, None, None, 72.0, true))
-                {
+                Some(p) => match WebSettings::from_params(p, "preview").and_then(|st| {
+                    web_cmds::optimize(
+                        &px,
+                        w as usize,
+                        photocraft_geom::Rect::new(0, 0, w as i32, h as i32),
+                        &st,
+                        None,
+                        web_cmds::WebMeta::default(),
+                        72.0,
+                        true,
+                    )
+                }) {
                     Ok(Optimized { preview, bytes, colors, ext, .. }) => (preview, Some(((bytes.len() as f64 * ratio) as usize, colors, ext))),
                     Err(_) => (vec![0; (w * h * 4) as usize], None),
                 },

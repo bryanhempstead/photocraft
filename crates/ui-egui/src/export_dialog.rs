@@ -11,7 +11,7 @@ use crate::state::DialogKind;
 use crate::theme::Tokens;
 use crate::{ExportSettings, PhotocraftApp};
 
-const FORMATS: [(&str, &str); 5] = [("png", "PNG"), ("jpg", "JPG"), ("webp", "WebP"), ("tif", "TIFF"), ("tga", "TGA")];
+const FORMATS: [(&str, &str); 6] = [("png", "PNG"), ("jpg", "JPG"), ("jxl", "JPEG XL"), ("webp", "WebP"), ("tif", "TIFF"), ("tga", "TGA")];
 
 pub fn open(app: &mut PhotocraftApp) -> Result<u64, String> {
     let st = app.session.active().ok_or("no document")?;
@@ -23,7 +23,7 @@ pub fn open(app: &mut PhotocraftApp) -> Result<u64, String> {
     f.insert("lossless".into(), json!(app.session.prefs().export.webp_lossless));
     f.insert("transparency".into(), json!(true));
     f.insert("scale".into(), json!(100));
-    f.insert("metadata".into(), json!("none"));
+    f.insert("metadata".into(), json!("all"));
     f.insert("__w".into(), json!(st.doc.size.width));
     f.insert("__h".into(), json!(st.doc.size.height));
     Ok(app.ui.open_dialog(DialogKind::Command, f))
@@ -49,6 +49,7 @@ pub fn quick_export_layer_png(app: &mut PhotocraftApp, layer: photocraft_doc::La
     f.insert("format".into(), json!("png"));
     f.insert("transparency".into(), json!(true));
     f.insert("scale".into(), json!(100));
+    f.insert("metadata".into(), json!("all"));
     f.insert("__layer".into(), json!(layer.0));
     confirm(app, &f)
 }
@@ -100,6 +101,9 @@ fn set_format_defaults(f: &mut Map<String, Value>, fmt: &str, prefs: &photocraft
         "jpg" => {
             f.insert("quality".into(), json!(prefs.jpeg_quality));
         }
+        "jxl" => {
+            f.insert("quality".into(), json!(90));
+        }
         "webp" => {
             f.insert("quality".into(), json!(prefs.webp_quality));
             f.insert("lossless".into(), json!(prefs.webp_lossless));
@@ -124,6 +128,7 @@ fn settings(f: &Map<String, Value>) -> ExportSettings {
         jpeg_quality: (fmt == "jpg").then_some(quality),
         webp_lossless: fmt != "webp" || lossless(f),
         webp_quality: (fmt == "webp" && !lossless(f)).then_some(quality),
+        jxl_quality: (fmt == "jxl").then_some(quality),
         xmp_all: s(f, "metadata") == "all",
         ..Default::default()
     }
@@ -162,7 +167,7 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Valu
                     crate::widgets::checkbox(ui, &mut ll, tl!("Lossless"));
                     f.insert("lossless".into(), json!(ll));
                 }
-                if fmt == "jpg" || (fmt == "webp" && !lossless(f)) {
+                if fmt == "jpg" || fmt == "jxl" || (fmt == "webp" && !lossless(f)) {
                     let mut q = n(f, "quality", 85.0) as f32;
                     crate::widgets::slider_row(ui, tl!("Quality"), &mut q, 1.0..=100.0, "%", None);
                     f.insert("quality".into(), json!(q.round()));

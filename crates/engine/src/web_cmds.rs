@@ -114,7 +114,7 @@ impl Default for WebSettings {
             progressive: false,
             optimized: true,
             embed_icc: false,
-            metadata: WebMetadata::Copyright,
+            metadata: WebMetadata::All,
             convert_to_srgb: true,
         }
     }
@@ -355,10 +355,35 @@ pub fn web_xmp(doc: &Document, m: WebMetadata) -> Option<String> {
     }
 }
 
+/// `doc`, taking the metadata of its largest placed photo when it has no camera data itself.
+pub(crate) fn with_placed_metadata(doc: &std::sync::Arc<Document>) -> std::sync::Arc<Document> {
+    if doc.metadata.exif.is_some() {
+        return doc.clone();
+    }
+    let Some(m) = photocraft_io::placed_metadata(doc) else { return doc.clone() };
+    let mut d = (**doc).clone();
+    d.metadata.exif = m.exif.map(std::sync::Arc::new);
+    d.metadata.xmp = d.metadata.xmp.or(m.xmp);
+    std::sync::Arc::new(d)
+}
+
+/// Camera data goes along only when all metadata is asked for.
+pub fn web_exif(doc: &Document, m: WebMetadata) -> Option<&[u8]> {
+    doc.metadata.exif.as_ref().filter(|_| m == WebMetadata::All).map(|e| e.as_slice())
+}
+
+/// The metadata an optimised file embeds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WebMeta<'a> {
+    pub xmp: Option<&'a str>,
+    pub exif: Option<&'a [u8]>,
+}
+
 /// Optimises `rect` of `px` (straight RGBA, `bw` wide) with `st`. `preview` also returns what
 /// the file looks like (the dialog's panes); exports skip it.
 #[allow(clippy::too_many_arguments)]
-pub fn optimize(px: &[[f32; 4]], bw: usize, rect: Rect, st: &WebSettings, icc: Option<&[u8]>, xmp: Option<&str>, dpi: f32, preview: bool) -> Result<Optimized> {
+pub fn optimize(px: &[[f32; 4]], bw: usize, rect: Rect, st: &WebSettings, icc: Option<&[u8]>, meta: WebMeta, dpi: f32, preview: bool) -> Result<Optimized> {
+    let WebMeta { xmp, exif } = meta;
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     if w == 0 || h == 0 {
         return Err(other("empty slice"));
@@ -388,12 +413,13 @@ pub fn optimize(px: &[[f32; 4]], bw: usize, rect: Rect, st: &WebSettings, icc: O
                 look = if alpha { data.clone() } else { data.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect() };
             }
             let layout = if alpha { photocraft_codecs::ChannelLayout::Rgba } else { photocraft_codecs::ChannelLayout::Rgb };
-            let meta = photocraft_codecs::Metadata { dpi: Some((dpi, dpi)), xmp: xmp.map(str::to_string), ..Default::default() };
+            let meta =
+                photocraft_codecs::Metadata { dpi: Some((dpi, dpi)), xmp: xmp.map(str::to_string), exif: exif.map(<[u8]>::to_vec), ..Default::default() };
             let img = photocraft_codecs::Image::from_u8(ww, hh, layout, data).map_err(e)?.with_icc(icc.map(<[u8]>::to_vec)).with_meta(meta);
             let opts = photocraft_codecs::EncodeOptions {
                 png_interlaced: st.interlaced,
                 embed_icc: icc.is_some(),
-                embed_metadata: xmp.is_some(),
+                embed_metadata: xmp.is_some() || exif.is_some(),
                 ..Default::default()
             };
             (photocraft_codecs::encode(&img, photocraft_codecs::Format::Png, &opts).map_err(e)?, None)
@@ -406,8 +432,9 @@ pub fn optimize(px: &[[f32; 4]], bw: usize, rect: Rect, st: &WebSettings, icc: O
             }
             // Save for Web's 0–100 quality → encoder 1–100.
             let q = st.quality.max(1);
-            let bytes = photocraft_codecs::web::encode_jpeg_rgb8(ww, hh, &rgb, q, st.progressive, st.optimized, icc.filter(|_| st.embed_icc), Some(dpi), xmp)
-                .map_err(e)?;
+            let bytes =
+                photocraft_codecs::web::encode_jpeg_rgb8(ww, hh, &rgb, q, st.progressive, st.optimized, icc.filter(|_| st.embed_icc), Some(dpi), xmp, exif)
+                    .map_err(e)?;
             if preview {
                 // The preview shows the compression artefacts.
                 look = match photocraft_codecs::decode(&bytes) {
@@ -710,12 +737,13 @@ fn save_for_web(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export.saveForWebLegacy";
     let st = WebSettings::from_params(p, cmd)?;
     let d = s.active().ok_or(EngineError::NoDocument)?;
-    let doc = d.doc.clone();
+    let doc = with_placed_metadata(&d.doc);
     let (wdoc, sx, sy) = web_document(&doc, p, &st)?;
     let buf = photocraft_compose::flatten(&wdoc);
     let bw = wdoc.size.width as usize;
     let icc = wdoc.icc_profile.as_deref().map(|v| v.as_slice());
     let xmp = web_xmp(&doc, st.metadata);
+    let meta = WebMeta { xmp: xmp.as_deref(), exif: web_exif(&doc, st.metadata) };
     let dpi = wdoc.resolution_dpi;
     let all = slices::resolve(&doc);
     let pick = p.get("slices").and_then(Value::as_str).unwrap_or("all");
@@ -733,11 +761,11 @@ fn save_for_web(s: &mut Session, p: &Value) -> Result<Value> {
     s.file_menu.last_web = Some(p.clone());
     // Estimate only (the dialog's annotations): the whole image, or each chosen slice.
     if single.is_none() && dir.is_none() {
-        let o = optimize(&buf.px, bw, wdoc.bounds(), &st, icc, xmp.as_deref(), dpi, false)?;
+        let o = optimize(&buf.px, bw, wdoc.bounds(), &st, icc, meta, dpi, false)?;
         return Ok(json!({"format": o.ext, "bytes": o.bytes.len(), "width": o.width, "height": o.height, "colors": o.colors}));
     }
     if let Some(path) = single.filter(|_| dir.is_none() && (all.len() == 1 || p.get("slices").is_none())) {
-        let o = optimize(&buf.px, bw, wdoc.bounds(), &st, icc, xmp.as_deref(), dpi, false)?;
+        let o = optimize(&buf.px, bw, wdoc.bounds(), &st, icc, meta, dpi, false)?;
         write_file(path, &o.bytes)?;
         crate::automate_cmds::fire_event(s, "export");
         return Ok(json!({"files": [path], "bytes": o.bytes.len(), "width": o.width, "height": o.height, "colors": o.colors}));
@@ -794,7 +822,7 @@ fn save_for_web(s: &mut Session, p: &Value) -> Result<Value> {
                 cells.push((piece, bg, text));
                 continue;
             }
-            let o = optimize(&buf.px, bw, piece, &st, icc, xmp.as_deref(), dpi, false)?;
+            let o = optimize(&buf.px, bw, piece, &st, icc, meta, dpi, false)?;
             let stem = if split { format!("{}_{:02}", slice_file(&r.name), k + 1) } else { slice_file(&r.name) };
             let name = unique(&stem, o.ext);
             let rel = if images.is_empty() { name.clone() } else { format!("{images}/{name}") };
@@ -862,7 +890,7 @@ fn quick_export(s: &mut Session, p: &Value) -> Result<Value> {
     let prefs = s.prefs().export.clone();
     let fmt = serde_json::to_value(prefs.quick_export_format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "png".into());
     let d = s.active().ok_or(EngineError::NoDocument)?;
-    let doc = d.doc.clone();
+    let doc = with_placed_metadata(&d.doc);
     let path = match p.get("path").and_then(Value::as_str).filter(|v| !v.is_empty()) {
         Some(v) => v.to_string(),
         None => {
@@ -923,7 +951,7 @@ fn quick_export(s: &mut Session, p: &Value) -> Result<Value> {
         wdoc.bounds(),
         &st,
         wdoc.icc_profile.as_deref().map(|v| v.as_slice()),
-        xmp.as_deref(),
+        WebMeta { xmp: xmp.as_deref(), exif: web_exif(&doc, st.metadata) },
         wdoc.resolution_dpi,
         false,
     )?;
@@ -1135,7 +1163,7 @@ pub fn generate_assets(doc: &Document, dir: &str) -> (Vec<String>, Vec<Value>) {
                     return Ok(out);
                 }
                 let buf = photocraft_compose::flatten(&wdoc);
-                let o = optimize(&buf.px, wdoc.size.width as usize, wdoc.bounds(), &st, None, None, wdoc.resolution_dpi, false)?;
+                let o = optimize(&buf.px, wdoc.size.width as usize, wdoc.bounds(), &st, None, WebMeta::default(), wdoc.resolution_dpi, false)?;
                 write_file(&out, &o.bytes)?;
                 Ok(out)
             })();

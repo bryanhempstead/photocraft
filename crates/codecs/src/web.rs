@@ -295,6 +295,7 @@ pub fn encode_jpeg_rgb8(
     icc: Option<&[u8]>,
     dpi: Option<f32>,
     xmp: Option<&str>,
+    exif: Option<&[u8]>,
 ) -> Result<Vec<u8>, CodecError> {
     let e = |e: jpeg_encoder::EncodingError| CodecError::encode(Format::Jpeg, e);
     let (Ok(w16), Ok(h16)) = (u16::try_from(width), u16::try_from(height)) else {
@@ -314,6 +315,14 @@ pub fn encode_jpeg_rgb8(
     if let Some(d) = dpi.filter(|d| *d >= 1.0) {
         let v = d.round().min(65535.0) as u16;
         enc.set_density(jpeg_encoder::Density::Inch { x: v, y: v });
+    }
+    if let Some(x) = exif {
+        let mut seg = b"Exif\0\0".to_vec();
+        seg.extend_from_slice(&crate::orientation::upright_exif(x));
+        // One segment holds 64 KB; a larger block (big thumbnail) can't be written.
+        if seg.len() <= 65_533 {
+            enc.add_app_segment(1, &seg).map_err(e)?;
+        }
     }
     if let Some(x) = xmp {
         let mut seg = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
@@ -404,8 +413,8 @@ mod tests {
     #[test]
     fn progressive_jpeg_decodes() {
         let rgb: Vec<u8> = (0..64 * 48 * 3).map(|i| (i % 251) as u8).collect();
-        let base = encode_jpeg_rgb8(64, 48, &rgb, 80, false, false, None, Some(72.0), Some("<x:xmpmeta/>")).unwrap();
-        let prog = encode_jpeg_rgb8(64, 48, &rgb, 80, true, true, None, None, None).unwrap();
+        let base = encode_jpeg_rgb8(64, 48, &rgb, 80, false, false, None, Some(72.0), Some("<x:xmpmeta/>"), None).unwrap();
+        let prog = encode_jpeg_rgb8(64, 48, &rgb, 80, true, true, None, None, None, None).unwrap();
         assert_ne!(base, prog);
         assert_eq!(crate::decode(&base).unwrap().meta.xmp.as_deref(), Some("<x:xmpmeta/>"));
         // SOF2 marks a progressive frame.
@@ -426,7 +435,7 @@ mod subsampling_tests {
         let rgb: Vec<u8> = (0..w * h).flat_map(|i| [((i % w) * 4) as u8, 76, ((i / w) * 5) as u8]).collect();
         for q in [30, 60, 95] {
             for (prog, opt) in [(false, false), (false, true), (true, false), (true, true)] {
-                let bytes = encode_jpeg_rgb8(w, h, &rgb, q, prog, opt, None, None, None).unwrap();
+                let bytes = encode_jpeg_rgb8(w, h, &rgb, q, prog, opt, None, None, None, None).unwrap();
                 let ours = crate::decode(&bytes).unwrap().convert(crate::ChannelLayout::Rgb, crate::SampleType::U8);
                 let err = ours.data().iter().zip(&rgb).map(|(a, b)| i32::from(*a).abs_diff(i32::from(*b))).max().unwrap();
                 assert!(err < 24, "q{q} progressive={prog} optimized={opt}: max error {err}");

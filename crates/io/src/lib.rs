@@ -176,7 +176,16 @@ fn import_stages(name: &str, bytes: &[u8], ctl: &photocraft_raster::Interrupt) -
     if raw::is_raw(bytes) {
         return raw::import_raw(name, bytes);
     }
-    flat::import_flat(name, bytes)
+    let mut r = flat::import_flat(name, bytes)?;
+    if r.document.metadata.exif.is_none() && photocraft_codecs::detect(bytes) == Some(photocraft_codecs::Format::Tiff) {
+        r.document.metadata.exif = photocraft_algo::exif::extract(bytes).map(std::sync::Arc::new);
+    }
+    Ok(r)
+}
+
+/// Whether this build can write files with extension `ext`.
+pub fn can_write(ext: &str) -> bool {
+    matches!(ext, "psd" | "psb") || ext == photocraft_format::EXTENSION || photocraft_codecs::from_extension(ext).is_some_and(|f| f.caps().write)
 }
 
 fn extension(name_or_ext: &str) -> String {
@@ -187,10 +196,57 @@ fn has_extension(name: &str, expected: &str) -> bool {
     name.rsplit(['/', '\\']).next().and_then(|name| name.rsplit_once('.')).is_some_and(|(base, ext)| !base.is_empty() && ext.eq_ignore_ascii_case(expected))
 }
 
+/// The EXIF and XMP of the largest visible placed photo that carries any (embedded files only;
+/// ponytail: a linked file's own metadata isn't read, add a file read here if that is wanted).
+pub fn placed_metadata(doc: &Document) -> Option<photocraft_codecs::Metadata> {
+    use photocraft_doc::{Layer, LayerContent, SmartSource};
+    type Found<'a> = Vec<(u64, &'a [u8])>;
+    fn walk<'a>(doc: &Document, layers: &'a [Layer], out: &mut Found<'a>) {
+        for l in layers.iter().filter(|l| l.visible) {
+            match &l.content {
+                LayerContent::Group(g) => walk(doc, &g.children, out),
+                LayerContent::Smart(s) => {
+                    if let (SmartSource::Embedded { bytes, .. }, Some(c)) = (&s.source, &s.cache) {
+                        let b = c.content_bounds().intersect(&doc.bounds());
+                        out.push((u64::from(b.width()) * u64::from(b.height()), bytes.as_slice()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(doc, &doc.layers, &mut found);
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    // The same file placed many times is read once.
+    let mut seen: Vec<*const u8> = Vec::new();
+    found.into_iter().filter(|f| f.0 > 0).find_map(|(_, b)| {
+        if seen.contains(&b.as_ptr()) {
+            return None;
+        }
+        seen.push(b.as_ptr());
+        photocraft_codecs::read_metadata(b).filter(|m| m.exif.is_some())
+    })
+}
+
 /// Exports `doc` to the format named by `name_or_ext` (a file name, path or
 /// bare extension).
 pub fn export(doc: &Document, name_or_ext: &str, opts: &ExportOptions) -> Result<ExportResult, IoError> {
     let ext = extension(name_or_ext);
+    // A picture made from placed photos keeps their camera data and captions.
+    let with_meta;
+    let mut doc = doc;
+    if ext != photocraft_format::EXTENSION
+        && opts.xmp == XmpEmbed::All
+        && doc.metadata.exif.is_none()
+        && let Some(m) = placed_metadata(doc)
+    {
+        let mut d = doc.clone();
+        d.metadata.exif = m.exif.map(std::sync::Arc::new);
+        d.metadata.xmp = d.metadata.xmp.or(m.xmp);
+        with_meta = d;
+        doc = &with_meta;
+    }
     if ext == photocraft_format::EXTENSION {
         let previews = photocraft_format::SaveOptions {
             thumbnail: Some(photocraft_compose::thumbnail(doc, 256)),

@@ -17,6 +17,10 @@ avif = ["image/avif"]
 # distributors choose it at build time; official builds and CI enable it (`--features heif` on the
 # apps). Without it HEIF files are still recognised and opening one is a clear "unsupported" error.
 heif = ["dep:photocraft-heif"]
+# JPEG XL *encode* via libjxl (C++, BSD), built from vendored source and linked statically (needs
+# cmake and a C++ compiler). Off by default; official native builds enable it. Without it, and on
+# wasm, JPEG XL stays read-only (jxl-oxide, pure Rust) and saving one is a clear error.
+jxl = ["dep:gamut-jxl", "dep:gamut-core"]
 
 [dependencies]
 thiserror.workspace = true
@@ -38,6 +42,8 @@ photocraft-heif = { path = "../heif", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon.workspace = true
 jxl-oxide = { version = "0.12", default-features = false, features = ["rayon"] }
+gamut-jxl = { version = "=0.5.0", default-features = false, features = ["encode"], optional = true }
+gamut-core = { version = "3", optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

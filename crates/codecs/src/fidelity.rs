@@ -152,6 +152,10 @@ pub(crate) fn plan(image: &Image, format: Format, _opts: &EncodeOptions) -> Plan
         // PNM: integer data can use any layout (PAM); float goes to PFM
         // which only has gray and RGB.
         Format::Pnm if sample.is_float() => Plan { layout: pick_layout(layout, &[ChannelLayout::Gray, ChannelLayout::Rgb], false), sample: SampleType::F32 },
+        // The JPEG XL encoder takes 8- and 16-bit integers only (float files still open).
+        Format::Jxl => {
+            Plan { layout: pick_layout(layout, c.layouts, c.alpha), sample: if sample == SampleType::U8 { SampleType::U8 } else { SampleType::U16 } }
+        }
         _ => Plan { layout: pick_layout(layout, c.layouts, c.alpha), sample: pick_sample(sample, c.depths) },
     }
 }

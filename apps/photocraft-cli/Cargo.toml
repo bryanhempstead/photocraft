@@ -9,6 +9,8 @@ license.workspace = true
 # Open HEIC/HEIF photos (the optional photocraft-heif crate). Not default so distributors choose
 # it; official builds (CI, packaging/, release) build with `--features heif`.
 heif = ["photocraft-codecs/heif"]
+# Save JPEG XL (libjxl, C++, built from vendored source).
+jxl = ["photocraft-codecs/jxl"]
 
 [lints]
 workspace = true

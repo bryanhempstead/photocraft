@@ -94,7 +94,12 @@ pub(crate) fn image_to_document(name: &str, img: &Image) -> Result<ImportResult,
     }
     doc.layers.push(bg);
     doc.icc_profile = img.icc.clone().map(Arc::new);
-    doc.metadata.exif = img.meta.exif.clone().map(Arc::new);
+    // A TIFF's camera data may be a Photoshop resource (see `export_flat`).
+    let resource = || {
+        let (r, _) = photocraft_psd::tiff::resources_from_bytes(img.meta.photoshop_resources.as_deref()?).ok()?;
+        r.into_iter().find(|r| r.id == photocraft_psd::resources::ids::EXIF).map(|r| r.data)
+    };
+    doc.metadata.exif = img.meta.exif.clone().or_else(resource).map(Arc::new);
     doc.metadata.xmp = img.meta.xmp.clone();
     if let Some((x, _)) = img.meta.dpi {
         doc.resolution_dpi = x;
@@ -319,6 +324,13 @@ pub fn export_flat(doc: &Document, format: Format, opts: &ExportOptions) -> Resu
             return Err(IoError::Unsupported(w.to_string()));
         }
         warnings.push(w.to_string());
+    }
+    if format == Format::Tiff
+        && let Some(exif) = img.meta.exif.clone()
+    {
+        // The TIFF codec has no EXIF directory: kept where Photoshop also keeps it.
+        let r = photocraft_psd::ImageResource::new(photocraft_psd::resources::ids::EXIF, exif);
+        img.meta.photoshop_resources = Some(photocraft_psd::tiff::resources_to_bytes(&[r])?);
     }
     let bytes = codecs::encode(&img, format, &opts.encode)?;
     Ok(ExportResult { bytes, warnings })

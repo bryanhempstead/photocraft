@@ -8,13 +8,14 @@ const LOSSLESS: &[u8] = include_bytes!("fixtures/rgb16-lossless.jxl");
 const ROTATED: &[u8] = include_bytes!("fixtures/rgb8-lossy-rotated.jxl");
 
 #[test]
-fn jxl_is_detected_and_read_only() {
+fn jxl_is_detected() {
     assert_eq!(detect(LOSSLESS), Some(Format::Jxl), "bare codestream");
     assert_eq!(detect(ROTATED), Some(Format::Jxl), "container");
     assert_eq!(from_extension("photo.JXL"), Some(Format::Jxl));
-    assert!(caps(Format::Jxl).read && !caps(Format::Jxl).write);
-    let img = decode(LOSSLESS).unwrap();
-    assert!(matches!(encode(&img, Format::Jxl, &EncodeOptions::default()), Err(CodecError::Unsupported { .. })));
+    assert!(caps(Format::Jxl).read);
+    assert_eq!(caps(Format::Jxl).write, cfg!(feature = "jxl"));
+    #[cfg(not(feature = "jxl"))]
+    assert!(matches!(encode(&decode(LOSSLESS).unwrap(), Format::Jxl, &EncodeOptions::default()), Err(CodecError::Unsupported { .. })));
 }
 
 #[test]
@@ -44,4 +45,32 @@ fn orientation_is_applied_once() {
 fn limits_are_checked_before_decoding() {
     let limits = Limits { max_width: 10, ..Default::default() };
     assert!(matches!(decode_with(LOSSLESS, &DecodeOptions { limits, ..Default::default() }), Err(CodecError::LimitExceeded(_))));
+}
+
+/// Size, metadata and colour survive a save, at the default quality and lossless.
+#[cfg(feature = "jxl")]
+#[test]
+fn jxl_round_trips_pixels_and_metadata() {
+    use photocraft_codecs::{ChannelLayout, EncodeOptions, Image, Metadata, read_metadata};
+    let (w, h) = (48u32, 32u32);
+    let exif = b"II*\0\x08\0\0\0\x01\0\x0f\x01\x02\0\x04\0\0\0Cam\0\0\0\0\0".to_vec();
+    let meta = Metadata { exif: Some(exif.clone()), xmp: Some("<x:xmpmeta>hi</x:xmpmeta>".into()), ..Default::default() };
+    for layout in [ChannelLayout::Gray, ChannelLayout::GrayA, ChannelLayout::Rgb, ChannelLayout::Rgba] {
+        let n = layout.channels();
+        let px: Vec<u8> = (0..w * h).flat_map(|i| (0..n as u32).map(move |c| ((i % w) * 4 + (i / w) * 2 + c * 9) as u8)).collect();
+        let img = Image::from_u8(w, h, layout, px.clone()).unwrap().with_meta(meta.clone());
+        let exact = decode(&encode(&img, Format::Jxl, &EncodeOptions { jxl_quality: 100, ..Default::default() }).unwrap()).unwrap();
+        assert_eq!((exact.dimensions(), exact.layout()), ((w, h), layout));
+        assert_eq!(exact.data(), &px[..], "{layout:?}");
+        let bytes = encode(&img, Format::Jxl, &EncodeOptions::default()).unwrap();
+        assert_eq!(decode(&bytes).unwrap().meta.xmp, meta.xmp);
+        let m = read_metadata(&bytes).unwrap();
+        assert_eq!((m.exif, m.xmp), (Some(exif.clone()), meta.xmp.clone()));
+        let bare = encode(&img, Format::Jxl, &EncodeOptions { embed_metadata: false, ..Default::default() }).unwrap();
+        assert!(read_metadata(&bare).is_none());
+    }
+    let deep: Vec<u16> = (0..w * h * 3).map(|i| (i * 13) as u16).collect();
+    let img = Image::from_u16(w, h, ChannelLayout::Rgb, &deep).unwrap();
+    let back = decode(&encode(&img, Format::Jxl, &EncodeOptions { jxl_quality: 100, ..Default::default() }).unwrap()).unwrap();
+    assert_eq!(back.data(), img.data());
 }

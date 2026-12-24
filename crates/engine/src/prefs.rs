@@ -77,7 +77,7 @@ choice!(LogDetail { SessionsOnly = "sessionsOnly", Concise = "concise", Detailed
 choice!(Ask { Always = "always", Never = "never", Ask = "ask" } default Always);
 choice!(QuickExportFormat { Png = "png", Jpg = "jpg", Gif = "gif", Webp = "webp" } default Png);
 choice!(ExportLocation { Ask = "ask", SameFolder = "sameFolder" } default Ask);
-choice!(ExportMetadata { None = "none", Copyright = "copyright", All = "all" } default Copyright);
+choice!(ExportMetadata { None = "none", Copyright = "copyright", All = "all" } default All);
 choice!(
     /// Painting cursors: Standard (tool icon), Precise (crosshair), Normal Brush Tip (the 50%
     /// opacity contour), Full Size Brush Tip (the whole diameter).
@@ -364,6 +364,8 @@ pub struct Export {
     pub webp_quality: u32,
     pub metadata: ExportMetadata,
     pub convert_to_srgb: bool,
+    /// The formats the Quick Export dialog offers (extensions from `quick_save::FORMATS`).
+    pub quick_formats: Vec<String>,
 }
 
 impl Default for Export {
@@ -374,8 +376,9 @@ impl Default for Export {
             jpeg_quality: 85,
             webp_lossless: true,
             webp_quality: 85,
-            metadata: ExportMetadata::Copyright,
+            metadata: ExportMetadata::All,
             convert_to_srgb: true,
+            quick_formats: ["jxl", "png", "jpg", "webp", "tif", "pdf"].map(String::from).to_vec(),
         }
     }
 }
