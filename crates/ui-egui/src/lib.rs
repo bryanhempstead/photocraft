@@ -93,6 +93,7 @@ pub mod native_menu;
 pub mod new_doc_ui;
 pub mod notices;
 mod opacity_keys;
+pub mod option_thumbs;
 pub mod outline;
 pub mod paint_mouse;
 pub mod palette;

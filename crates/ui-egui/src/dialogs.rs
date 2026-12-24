@@ -118,11 +118,9 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 800.0
             } else if about_tabs {
                 700.0
-            } else if d.kind == DialogKind::LayerStyle
-                || d.fields.contains_key("__export")
-                || crate::quick_save_ui::owns(&d.fields)
-                || crate::color_picker_ui::owns(&d.fields)
-            {
+            } else if crate::quick_save_ui::owns(&d.fields) {
+                620.0
+            } else if d.kind == DialogKind::LayerStyle || d.fields.contains_key("__export") || crate::color_picker_ui::owns(&d.fields) {
                 600.0
             } else {
                 440.0
@@ -200,7 +198,12 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     }
                     // OK and Cancel stay on screen, however many settings there are.
                     let room = (ui.ctx().content_rect().height() - 170.0).max(160.0);
-                    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| crate::filter_dialog::body(ui, &mut fields));
+                    let cmd = fields.get("__command").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let shop = crate::filter_dialog::shows_tiles(&cmd).then(|| crate::option_thumbs::Shop::new(app, ui.ctx(), &cmd, &fields));
+                    egui::ScrollArea::vertical()
+                        .max_height(room)
+                        .min_scrolled_height(room)
+                        .show(ui, |ui| crate::filter_dialog::body(ui, &mut fields, shop.as_ref()));
                 }
                 DialogKind::Command if fields.contains_key("__form") => crate::view_cmds::form_body(ui, &mut fields),
                 DialogKind::Command => {}

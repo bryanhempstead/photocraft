@@ -2,15 +2,12 @@
 //! every option as a small rendering of the user's own layer with the current settings.
 //! The fields are the parameters of `filter.pixelate.dither`; keys starting `__` are the panel's own.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
 use egui::{self, Color32, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use photocraft_color::{Color, ColorMode, PixelFormat, SampleType};
-use photocraft_doc::{Document, LayerId, Size};
+use photocraft_doc::{Document, LayerId};
 use serde_json::{Map, Value, json};
 
 use crate::PhotocraftApp;
+use crate::option_thumbs::{Inks, Shop, THUMB};
 use crate::theme::mono;
 
 pub const COMMAND: &str = "filter.pixelate.dither";
@@ -18,8 +15,6 @@ pub const COMMAND: &str = "filter.pixelate.dither";
 pub const WIDTH: f32 = 368.0;
 const ROW: f32 = 30.0;
 const LABEL: f32 = 104.0;
-/// Thumbnails are rendered at twice this size.
-const THUMB: egui::Vec2 = vec2(84.0, 60.0);
 
 const BLACK: Color32 = Color32::BLACK;
 const BOX: Color32 = Color32::from_gray(20);
@@ -29,6 +24,8 @@ const LINE: Color32 = Color32::from_gray(58);
 const EDGE: Color32 = Color32::from_gray(98);
 const DIM: Color32 = Color32::from_gray(158);
 const LIGHT: Color32 = Color32::from_gray(238);
+
+const INKS: Inks = Inks { on: LIGHT, text: DIM, edge: LINE, back: Color32::from_gray(26) };
 
 type Stroked = &'static [&'static [(f32, f32)]];
 type Fields = Map<String, Value>;
@@ -170,119 +167,6 @@ fn put(f: &mut Fields, k: &str, v: f32) {
     f.insert(k.into(), json!((v * 10.0).round() / 10.0));
 }
 
-// ---- Thumbnails ----
-
-/// The small copy of the layer and the options rendered from it. Lives in egui's memory while the app runs.
-#[derive(Default)]
-struct Thumbs {
-    source: Option<(u64, Arc<Document>)>,
-    /// By `field=value`: the settings it was rendered with, and the picture.
-    done: HashMap<String, (u64, egui::TextureHandle)>,
-}
-
-fn hash(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
-}
-
-/// The middle of the active layer (of the whole picture when it has no pixels of its own) as a
-/// one-layer document of at most twice [`THUMB`].
-fn small_copy(doc: &Document, active: Option<LayerId>) -> Document {
-    let max = (THUMB.x as u32 * 2, THUMB.y as u32 * 2);
-    let canvas = doc.bounds();
-    let bounds = active.and_then(|id| doc.layer(id)).and_then(|l| l.surface()).map(|s| s.content_bounds().intersect(&canvas)).filter(|r| !r.is_empty());
-    let r = bounds.unwrap_or(canvas);
-    // Big enough to fill a thumbnail; what hangs over is cut off below.
-    let k = (r.width() / max.0).min(r.height() / max.1).max(1);
-    let p = crate::proxy::proxy_document(doc, k);
-    let layer = active.filter(|_| bounds.is_some()).and_then(|id| p.layer(id));
-    let area = layer.and_then(|l| l.surface()).map(|s| s.content_bounds().intersect(&p.bounds())).filter(|r| !r.is_empty());
-    let buf = match (layer, area) {
-        (Some(l), Some(a)) => {
-            // As the filter sees it: the layer's pixels without its opacity or being hidden.
-            let mut l = l.clone();
-            (l.visible, l.opacity, l.clipped) = (true, 1.0, false);
-            photocraft_compose::render_layer(&l, a)
-        }
-        _ => photocraft_compose::flatten(&p),
-    };
-    let (w, h) = (buf.rect.width() as usize, buf.rect.height() as usize);
-    let size = Size::new((w as u32).clamp(1, max.0), (h as u32).clamp(1, max.1));
-    let mut out = Document::with_background("dither", size, ColorMode::Rgb, SampleType::U8, Color::WHITE);
-    let (cw, ch) = (size.width as usize, size.height as usize);
-    let (x0, y0) = (w.saturating_sub(cw) / 2, h.saturating_sub(ch) / 2);
-    let data: Vec<f32> = buf.px.chunks_exact(w.max(1)).skip(y0).take(ch).flat_map(|line| line.iter().skip(x0).take(cw)).flatten().copied().collect();
-    if data.len() == size.width as usize * size.height as usize * 4
-        && let Some(s) = out.layers.first_mut().and_then(|l| l.surface_mut())
-    {
-        let mut px = photocraft_raster::Surface::new(PixelFormat::RGBA8);
-        px.write_region(photocraft_geom::Rect::from_size(size), &data);
-        *s = px;
-    }
-    out
-}
-
-/// What the pickers need to render an option.
-struct Shop {
-    thumbs: Arc<Mutex<Thumbs>>,
-    source: Option<Arc<Document>>,
-    /// The panel's settings, as command parameters.
-    params: Map<String, Value>,
-    /// Stop starting new renderings at this time (ms), so the panel stays quick.
-    until: f64,
-}
-
-impl Shop {
-    fn new(app: &PhotocraftApp, ctx: &egui::Context, f: &Fields) -> Self {
-        let thumbs: Arc<Mutex<Thumbs>> = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Thumbs>>>(egui::Id::new("dither-thumbs")).clone());
-        let source = app.session.active().map(|st| {
-            let key = hash(&format!("{:?} {} {:?}", st.doc.id, st.revision, st.active_layer));
-            let mut t = thumbs.lock().unwrap_or_else(|e| e.into_inner());
-            match &t.source {
-                Some((k, d)) if *k == key => d.clone(),
-                _ => {
-                    let d = Arc::new(small_copy(&st.doc, st.active_layer));
-                    t.source = Some((key, d.clone()));
-                    d
-                }
-            }
-        });
-        let mut params = crate::filter_dialog::params_of(f).as_object().cloned().unwrap_or_default();
-        params.remove("target");
-        // Dots of a size that reads on a thumbnail, whatever the picture's scale.
-        params.insert("scale".into(), json!(num(f, "scale").clamp(1.0, 2.0)));
-        params.insert("inputDpi".into(), json!(300));
-        Shop { thumbs, source, params, until: crate::gpu_canvas::now_ms() + 12.0 }
-    }
-
-    /// The rendering of `with`, cached as `key`. An outdated one stays up until its turn comes.
-    fn get(&self, ctx: &egui::Context, key: &str, with: &[(&str, Value)]) -> Option<egui::TextureId> {
-        let source = self.source.as_ref()?;
-        let mut p = self.params.clone();
-        p.extend(with.iter().map(|(k, v)| (k.to_string(), v.clone())));
-        let p = Value::Object(p);
-        let mut t = self.thumbs.lock().unwrap_or_else(|e| e.into_inner());
-        let want = hash(&format!("{:?}{p}", t.source.as_ref().map(|s| s.0)));
-        let old = t.done.get(key).map(|(h, tex)| (*h, tex.id()));
-        if let Some((h, id)) = old
-            && h == want
-        {
-            return Some(id);
-        }
-        if crate::gpu_canvas::now_ms() > self.until {
-            ctx.request_repaint();
-            return old.map(|o| o.1);
-        }
-        let r = crate::filter_dialog::preview_document(source, source.layers.first().map(|l| l.id), COMMAND, &p, 1)?;
-        let buf = photocraft_compose::flatten(&r);
-        let px: Vec<u8> = buf.px.iter().flatten().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
-        let img = egui::ColorImage::from_rgba_unmultiplied([buf.rect.width() as usize, buf.rect.height() as usize], &px);
-        let tex = ctx.load_texture(format!("dither-{key}"), img, egui::TextureOptions::NEAREST);
-        let id = tex.id();
-        t.done.insert(key.into(), (want, tex));
-        Some(id)
-    }
-}
-
 // ---- Controls ----
 
 fn say(ui: &Ui, at: Pos2, align: egui::Align2, s: &str, size: f32, c: Color32) {
@@ -404,7 +288,7 @@ fn picker(ui: &mut Ui, shop: &Shop, f: &mut Fields, name: &str, key: &str, group
                     for line in options.chunks(ACROSS) {
                         ui.horizontal(|ui| {
                             for (value, label) in line {
-                                if cell(ui, shop, key, value, label, *value == cur, with) {
+                                if shop.tile(ui, key, value, label, *value == cur, &with(value), &INKS) {
                                     chosen = Some(value.clone());
                                 }
                             }
@@ -421,28 +305,6 @@ fn picker(ui: &mut Ui, shop: &Shop, f: &mut Fields, name: &str, key: &str, group
         let v = if f.get(key).is_some_and(|c| !c.is_string()) { serde_json::from_str(&v).unwrap_or(Value::String(v)) } else { Value::String(v) };
         f.insert(key.into(), v);
     }
-}
-
-fn cell(ui: &mut Ui, shop: &Shop, key: &str, value: &str, label: &str, picked: bool, with: &dyn Fn(&str) -> Vec<(&'static str, Value)>) -> bool {
-    let (r, resp) = ui.allocate_exact_size(THUMB + vec2(0.0, 18.0), Sense::click());
-    if !ui.is_rect_visible(r) {
-        return false;
-    }
-    let pic = Rect::from_min_size(r.min, THUMB);
-    ui.painter().rect_filled(pic, 3.0, Color32::from_gray(26));
-    if let Some(id) = shop.get(ui.ctx(), &format!("{key}={value}"), &with(value)) {
-        // The whole picture, centred, in its own proportions.
-        let size = shop.source.as_ref().map_or(THUMB, |d| vec2(d.size.width as f32, d.size.height as f32));
-        let s = (THUMB.x / size.x).min(THUMB.y / size.y);
-        ui.painter().image(id, Rect::from_center_size(pic.center(), size * s), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-    }
-    let edge = if picked { Stroke::new(2.0, LIGHT) } else { Stroke::new(1.0, if resp.hovered() { DIM } else { LINE }) };
-    ui.painter().rect_stroke(pic, 3.0, edge, StrokeKind::Inside);
-    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), egui::FontId::proportional(10.0), if picked { LIGHT } else { DIM });
-    job.wrap = egui::text::TextWrapping::truncate_at_width(THUMB.x);
-    let g = ui.painter().layout_job(job);
-    ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, pic.bottom() + 4.0), g, DIM);
-    resp.on_hover_text(label).clicked()
 }
 
 fn hex(c: Color32) -> String {
@@ -691,7 +553,7 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut Ui, f: &mut Fields) -> (egui::Vec2
     if folded {
         return (drag, done);
     }
-    let shop = Shop::new(app, ui.ctx(), f);
+    let shop = Shop::new(app, ui.ctx(), COMMAND, f);
     let room = (ui.ctx().content_rect().height() - 176.0).max(200.0);
     // A popup offers only its last height: ask for the room there is.
     egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| settings(app, ui, f, &shop));
@@ -918,7 +780,7 @@ mod tests {
     fn thumbnails_show_the_layer_with_each_option() {
         let app = app();
         let st = app.session.active().unwrap();
-        let small = small_copy(&st.doc, st.active_layer);
+        let (small, _) = crate::option_thumbs::small_copy(&st.doc, st.active_layer);
         assert!(small.size.width <= 168 && small.size.height <= 120 && small.size.width > 80, "{:?}", small.size);
         let render = |algo: &str| {
             let d = crate::filter_dialog::preview_document(&small, Some(small.layers[0].id), COMMAND, &json!({"algorithm": algo, "scale": 2}), 1).unwrap();

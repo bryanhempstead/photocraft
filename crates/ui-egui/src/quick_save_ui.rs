@@ -13,6 +13,11 @@ const FITS: [(&str, &str); 3] = [("whole", "Fit Whole Picture"), ("fill", "Fill 
 /// The choices kept for next time.
 const KEPT: [&str; 9] = ["dir", "format", "date", "group", "quality", "open", "onePdf", "page", "fit"];
 
+type Board = (egui::TextureHandle, egui::Vec2);
+
+#[derive(Clone, Default)]
+struct Pictures(std::sync::Arc<std::collections::HashMap<u64, Board>>);
+
 pub fn owns(f: &Map<String, Value>) -> bool {
     f.contains_key("__quickSave")
 }
@@ -152,11 +157,88 @@ pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value,
     r
 }
 
+/// Cards of the artboards: three across.
+const ACROSS: usize = 3;
+const GAP: f32 = 12.0;
+const PICTURE: f32 = 132.0;
+const CARD: egui::Vec2 = egui::vec2((WIDTH - 2.0 * GAP - 8.0) / 3.0, PICTURE + 72.0);
+const WIDTH: f32 = 600.0;
+
+/// Each artboard's picture and size in pixels, by layer id. Rendered once per change of the document.
+fn pictures(app: &PhotocraftApp, ctx: &egui::Context) -> Pictures {
+    let Some(st) = app.session.active() else { return Pictures::default() };
+    let (id, now) = (egui::Id::new("quick-save-pictures"), format!("{:?} {}", st.doc.id, st.revision));
+    if let Some((was, done)) = ctx.data(|d| d.get_temp::<(String, Pictures)>(id))
+        && was == now
+    {
+        return done;
+    }
+    let boards = st.doc.artboards();
+    // Sharp on a Retina screen.
+    let k = boards.iter().map(|b| (b.2.rect.width().max(b.2.rect.height()) / 380).max(1)).min().unwrap_or(1);
+    let small = crate::proxy::proxy_document(&st.doc, k);
+    let done: std::collections::HashMap<u64, Board> = small
+        .artboards()
+        .iter()
+        .filter_map(|(b, _, a)| {
+            let buf = photocraft_compose::render(&small, a.rect);
+            let size = [buf.rect.width() as usize, buf.rect.height() as usize];
+            let px: Vec<u8> = buf.px.iter().flatten().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+            let full = st.doc.layer(*b)?.artboard()?.rect;
+            let tex = ctx.load_texture("quick-save-board", egui::ColorImage::from_rgba_unmultiplied(size, &px), egui::TextureOptions::LINEAR);
+            Some((b.0, (tex, egui::vec2(full.width() as f32, full.height() as f32))))
+        })
+        .collect();
+    let done = Pictures(std::sync::Arc::new(done));
+    ctx.data_mut(|d| d.insert_temp(id, (now, done.clone())));
+    done
+}
+
+/// The paper a picture goes on (`None`: just the picture), as `quick_save::on_page` lays it out.
+struct Sheet {
+    page: Option<(f32, f32)>,
+    fit: String,
+    dpi: f32,
+}
+
+impl Sheet {
+    /// The paper and the picture's place inside `area`.
+    fn place(&self, area: egui::Rect, px: egui::Vec2) -> (egui::Rect, egui::Rect) {
+        let within = |s: egui::Vec2| egui::Rect::from_center_size(area.center(), s * (area.width() / s.x).min(area.height() / s.y));
+        let Some((w, h)) = self.page else {
+            let r = within(px);
+            return (r, r);
+        };
+        // The paper turns with the picture.
+        let paper = if (px.x > px.y) == (w > h) || px.x == px.y { egui::vec2(w, h) } else { egui::vec2(h, w) };
+        let r = within(paper);
+        let (x, y) = (px.x / paper.x, px.y / paper.y);
+        let dpi = match self.fit.as_str() {
+            "fill" => x.min(y),
+            "actual" => self.dpi,
+            _ => x.max(y),
+        };
+        (r, egui::Rect::from_center_size(r.center(), px / dpi * (r.width() / paper.x)))
+    }
+
+    fn paint(&self, ui: &egui::Ui, area: egui::Rect, id: egui::TextureId, px: egui::Vec2) {
+        let (paper, picture) = self.place(area, px);
+        ui.painter().rect_filled(paper.translate(egui::vec2(0.0, 2.0)).expand(1.0), 1.0, egui::Color32::from_black_alpha(70));
+        if self.page.is_some() {
+            ui.painter().rect_filled(paper, 0.0, egui::Color32::WHITE);
+        } else {
+            crate::widgets::checker(ui.painter(), paper, 6.0);
+        }
+        let all = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().with_clip_rect(paper.intersect(ui.clip_rect())).image(id, picture, all, egui::Color32::WHITE);
+    }
+}
+
 pub fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     let t = Tokens::get(ui.ctx());
     let formats = formats(app);
     let mut items: Vec<Value> = f.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-    ui.set_width(560.0);
+    ui.set_width(WIDTH);
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 12.0);
 
     ui.horizontal(|ui| {
@@ -189,55 +271,83 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Valu
     });
 
     let suffix = if on(f, "date") { date_suffix() } else { String::new() };
+    let pictures = pictures(app, ui.ctx());
+    let page = photocraft_engine::quick_save::PAGES.iter().find(|p| p.0 == text(f, "page")).map(|p| (p.2 as f32, p.3 as f32));
+    let sheet = Sheet { page, fit: text(f, "fit"), dpi: app.session.active().map_or(300.0, |s| s.doc.resolution_dpi).max(1.0) };
     let last_id = egui::Id::new("quick-save-last");
+    let one_pdf = on(f, "onePdf");
     // A set height: the dialog doesn't move as boards are picked.
-    egui::ScrollArea::vertical().max_height(264.0).auto_shrink([false, true]).show(ui, |ui| {
+    let tall = (ui.ctx().content_rect().height() - 440.0).clamp(CARD.y, CARD.y * 2.0 + GAP);
+    egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
         let mut run = None;
         let mut dragged = None;
-        let mut rows = Vec::new();
-        for (i, it) in items.iter_mut().enumerate() {
-            let row = ui.horizontal(|ui| {
-                // Ids follow the board, not the row, so a drag survives the rows changing places.
-                let board = it["artboard"].as_u64().unwrap_or(i as u64);
-                let (grip, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
-                let g = ui.interact(grip.expand(4.0), egui::Id::new(("quick-save-grip", board)), egui::Sense::drag());
-                let ink = egui::Stroke::new(1.5, if g.hovered() || g.dragged() { t.text } else { t.text_dim });
-                for y in [-4.0, 0.0, 4.0] {
-                    ui.painter().hline(grip.x_range(), grip.center().y + y, ink);
-                }
-                if g.dragged() {
-                    dragged = Some(i);
-                }
-                g.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(tl!("Drag to change the order"));
-                let mut picked = it["on"] == json!(true);
-                if crate::widgets::checkbox(ui, &mut picked, "").clicked() {
-                    it["on"] = json!(picked);
-                    // ⇧-click carries the choice over the run since the last click.
-                    let from = ui.data(|d| d.get_temp::<usize>(last_id)).filter(|_| ui.input(|k| k.modifiers.shift));
-                    run = Some((from.unwrap_or(i), i, picked));
-                    ui.data_mut(|d| d.insert_temp(last_id, i));
-                }
-                let mut name = it["name"].as_str().unwrap_or_default().to_string();
-                if ui.add(egui::TextEdit::singleline(&mut name).id_salt(("quick-save-name", board)).desired_width(262.0)).changed() {
-                    it["name"] = json!(name);
-                }
-                ui.label(egui::RichText::new(format!("{suffix}.{}", it["format"].as_str().unwrap_or_default())).color(t.text_dim));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(12.0);
-                    let mut fmt = it["format"].as_str().unwrap_or("jxl").to_string();
-                    if crate::widgets::dropdown(ui, &format!("quick-save-format-{board}"), &mut fmt, &formats, 84.0) {
-                        it["format"] = json!(fmt);
+        let mut cards = Vec::new();
+        let mut pdf_page = 0;
+        let count = items.len();
+        for (row, line) in items.chunks_mut(ACROSS).enumerate() {
+            ui.horizontal(|ui| {
+                for (col, it) in line.iter_mut().enumerate() {
+                    let i = row * ACROSS + col;
+                    // Ids follow the board, not its place, so a drag survives the cards changing places.
+                    let board = it["artboard"].as_u64().unwrap_or(i as u64);
+                    let (card, _) = ui.allocate_exact_size(CARD, egui::Sense::hover());
+                    cards.push(card);
+                    let mut picked = it["on"] == json!(true);
+                    let pic = egui::Rect::from_min_size(card.min, egui::vec2(CARD.x, PICTURE));
+                    let resp = ui.interact(pic, egui::Id::new(("quick-save-card", board)), egui::Sense::click_and_drag());
+                    let edge = if picked { egui::Stroke::new(2.0, t.accent) } else { egui::Stroke::new(1.0, t.field_border) };
+                    ui.painter().rect(card, 8.0, t.field, edge, egui::StrokeKind::Inside);
+                    if let Some((tex, px)) = pictures.0.get(&board) {
+                        sheet.paint(ui, pic.shrink(12.0), tex.id(), *px);
                     }
-                });
+                    if resp.dragged() {
+                        dragged = Some(i);
+                    }
+                    let toggled = resp.clicked();
+                    resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(tl!("Click to pick, drag to change the order"));
+                    let mut corner =
+                        ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(card.min + egui::vec2(8.0, 6.0), egui::vec2(24.0, 24.0))));
+                    if crate::widgets::checkbox(&mut corner, &mut picked, "").clicked() || toggled {
+                        picked = it["on"] != json!(true);
+                        it["on"] = json!(picked);
+                        // ⇧-click carries the choice over the run since the last click.
+                        let from = ui.data(|d| d.get_temp::<usize>(last_id)).filter(|_| ui.input(|k| k.modifiers.shift));
+                        run = Some((from.unwrap_or(i), i, picked));
+                        ui.data_mut(|d| d.insert_temp(last_id, i));
+                    }
+                    // Its page in the one PDF.
+                    if one_pdf && picked && it["format"] == json!("pdf") {
+                        pdf_page += 1;
+                        let at = pic.right_top() + egui::vec2(-18.0, 18.0);
+                        ui.painter().circle_filled(at, 11.0, t.accent);
+                        ui.painter().text(at, egui::Align2::CENTER_CENTER, pdf_page.to_string(), crate::theme::semibold(12.0), t.accent_text);
+                    }
+                    let rest = egui::Rect::from_min_max(pic.left_bottom() + egui::vec2(10.0, 0.0), card.max - egui::vec2(10.0, 10.0));
+                    let mut below = ui
+                        .new_child(egui::UiBuilder::new().id_salt(("quick-save-below", board)).max_rect(rest).layout(egui::Layout::top_down(egui::Align::Min)));
+                    below.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
+                    let mut name = it["name"].as_str().unwrap_or_default().to_string();
+                    if below.add(egui::TextEdit::singleline(&mut name).id_salt(("quick-save-name", board)).desired_width(rest.width())).changed() {
+                        it["name"] = json!(name);
+                    }
+                    below.horizontal(|ui| {
+                        let mut fmt = it["format"].as_str().unwrap_or("jxl").to_string();
+                        if crate::widgets::dropdown(ui, &format!("quick-save-format-{board}"), &mut fmt, &formats, 78.0) {
+                            it["format"] = json!(fmt);
+                        }
+                        ui.add(egui::Label::new(egui::RichText::new(&suffix).size(11.0).color(t.text_dim)).truncate());
+                    });
+                }
             });
-            rows.push(row.response.rect);
         }
         if let (Some(from), Some(p)) = (dragged, ui.input(|k| k.pointer.latest_pos())) {
-            let to = rows.iter().position(|r| p.y < r.bottom() + 6.0).unwrap_or(rows.len() - 1);
+            let near = |r: &egui::Rect| r.distance_sq_to_pos(p);
+            let to = (0..count).min_by(|a, b| near(&cards[*a]).total_cmp(&near(&cards[*b]))).unwrap_or(from);
             let it = items.remove(from);
             items.insert(to, it);
             // Held near the top or bottom edge, the list scrolls.
-            ui.scroll_to_rect(egui::Rect::from_center_size(egui::pos2(rows[0].left(), p.y), egui::vec2(1.0, 48.0)), None);
+            ui.scroll_to_rect(egui::Rect::from_center_size(egui::pos2(cards[0].left(), p.y), egui::vec2(1.0, 48.0)), None);
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             ui.ctx().request_repaint();
         }
@@ -383,6 +493,39 @@ mod tests {
         }
         assert!(crate::dialogs::confirm(&mut app, id).is_err());
         assert_eq!(app.ui.dialogs.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The paper drawn around a picture matches what is written.
+    #[test]
+    fn the_sheet_shows_the_chosen_fit() {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(170.0, 110.0));
+        let at = |fit: &str, px| Sheet { page: Some((8.5, 11.0)), fit: fit.into(), dpi: 100.0 }.place(area, px);
+        let near = |a: egui::Vec2, b: egui::Vec2| assert!((a - b).length() < 0.1, "{a:?} {b:?}");
+        let (paper, whole) = at("whole", egui::vec2(800.0, 800.0));
+        near(paper.size(), egui::vec2(85.0, 110.0));
+        near(whole.size(), egui::vec2(85.0, 85.0));
+        near(at("fill", egui::vec2(800.0, 800.0)).1.size(), egui::vec2(110.0, 110.0));
+        near(at("actual", egui::vec2(425.0, 550.0)).1.size(), egui::vec2(42.5, 55.0));
+        // A wide picture turns the paper.
+        assert!(at("whole", egui::vec2(900.0, 400.0)).0.width() > 110.0);
+        let own = Sheet { page: None, fit: String::new(), dpi: 100.0 }.place(area, egui::vec2(200.0, 100.0));
+        assert_eq!(own.0, own.1);
+    }
+
+    #[test]
+    fn every_artboard_gets_its_picture() {
+        let dir = temp("cards");
+        let app = app(&dir, &["a", "b"]);
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 900.0)).build_ui_state(|ui, app| crate::dialogs::show(app, ui.ctx()), app);
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        // The fonts are there from the next frame on, so the window opens after it.
+        h.run_steps(1);
+        start(h.state_mut()).unwrap();
+        h.run_steps(3);
+        let p = pictures(h.state(), &h.ctx);
+        assert_eq!(p.0.len(), 2);
+        assert!(p.0.values().all(|(_, px)| *px == egui::vec2(20.0, 10.0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -281,7 +281,8 @@ fn uses_logarithmic_slider(min: f32, max: f32) -> bool {
 }
 
 /// Dialog body for filter commands.
-pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
+/// `shop` renders the options of a choice as thumbnails; without it they are a plain list.
+pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>, shop: Option<&crate::option_thumbs::Shop>) {
     let t = Tokens::get(ui.ctx());
     let cmd = f.get("__command").and_then(Value::as_str).unwrap_or_default().to_string();
     // Plug-in dialogs carry their own spec (from the plug-in's manifest).
@@ -329,6 +330,10 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                 // and are shown as they are written.
                 let runtime = runtime_choices(&cmd, &p.key);
                 let options = runtime.clone().unwrap_or(options);
+                if let Some(shop) = shop {
+                    choice_tiles(ui, shop, f, &p.key, &options, runtime.is_some());
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(label(&p.key)).color(t.text_dim));
                     let mut cur = f.get(&p.key).and_then(Value::as_str).or(options.first().map(String::as_str)).unwrap_or_default().to_string();
@@ -410,6 +415,35 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     }
 }
 
+/// Whether `command`'s dialog shows its options as thumbnails: a filter with a list to choose from.
+pub fn shows_tiles(command: &str) -> bool {
+    command.starts_with("filter.")
+        && photocraft_engine::commands::find(command).is_some_and(|c| parse_spec(c.params).iter().any(|p| matches!(p.kind, Kind::Choice(_))))
+}
+
+fn choice_tiles(ui: &mut egui::Ui, shop: &crate::option_thumbs::Shop, f: &mut Map<String, Value>, key: &str, options: &[String], as_written: bool) {
+    let t = Tokens::get(ui.ctx());
+    let inks = crate::option_thumbs::Inks { on: t.accent, text: t.text_dim, edge: t.field_border, back: t.field };
+    let cur = f.get(key).and_then(Value::as_str).or(options.first().map(String::as_str)).unwrap_or_default().to_string();
+    ui.label(egui::RichText::new(label(key)).color(t.text_dim));
+    let gap = 8.0;
+    let across = (((ui.available_width() + gap) / (crate::option_thumbs::THUMB.x + gap)) as usize).max(1);
+    let mut chosen = cur.clone();
+    for line in options.chunks(across) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for o in line {
+                let name = if as_written { o.clone() } else { choice_label(o) };
+                if shop.tile(ui, key, o, &name, *o == cur, &[(key, json!(o))], &inks) {
+                    chosen = o.clone();
+                }
+            }
+        });
+    }
+    ui.add_space(4.0);
+    f.insert(key.into(), json!(chosen));
+}
+
 /// User-facing params (strip the dialog's private `__` keys).
 pub fn params_of(f: &Map<String, Value>) -> Value {
     // A document picker left at "None" (-1) means "not given".
@@ -419,7 +453,21 @@ pub fn params_of(f: &Map<String, Value>) -> Value {
 
 /// Compute a preview document: run `command` with `params` on the proxy (scaled) copy of `doc`.
 pub fn preview_document(doc: &Document, active: Option<photocraft_doc::LayerId>, command: &str, params: &Value, k: u32) -> Option<Document> {
-    let proxy = crate::proxy::proxy_document(doc, k);
+    let mut proxy = crate::proxy::proxy_document(doc, k);
+    // A smart object would be placed again from its full-size source, off the small copy: filter its
+    // shrunken picture instead.
+    if k > 1
+        && let Some(l) = active.and_then(|id| proxy.layer_mut(id))
+        && let photocraft_doc::LayerContent::Smart(so) = &l.content
+        && let Some(picture) = so.cache.clone()
+    {
+        l.content = photocraft_doc::LayerContent::Raster(picture);
+    }
+    run_on(proxy, active, command, params, k)
+}
+
+/// Run `command` on `proxy`, a copy `k` times smaller than the picture `params` are meant for.
+pub(crate) fn run_on(proxy: Document, active: Option<photocraft_doc::LayerId>, command: &str, params: &Value, k: u32) -> Option<Document> {
     let mut s = photocraft_engine::Session::new();
     s.add_document(proxy, None);
     if let Some(id) = active {
@@ -484,7 +532,7 @@ mod tests {
     fn layer_id_params_stay_out_of_the_dialog() {
         let mut f = Map::new();
         f.insert("__command".into(), json!("edit.autoAlignLayers"));
-        egui::Context::default().run_ui(Default::default(), |ui| body(ui, &mut f)).textures_delta.clear();
+        egui::Context::default().run_ui(Default::default(), |ui| body(ui, &mut f, None)).textures_delta.clear();
         assert!(!params_of(&f).as_object().unwrap().contains_key("reference"), "{f:?}");
     }
 
@@ -504,7 +552,7 @@ mod tests {
         }
         let mut f = Map::new();
         f.insert("__command".into(), json!("filter.pixelate.dither"));
-        egui::Context::default().run_ui(Default::default(), |ui| body(ui, &mut f)).textures_delta.clear();
+        egui::Context::default().run_ui(Default::default(), |ui| body(ui, &mut f, None)).textures_delta.clear();
         let p = params_of(&f);
         assert_eq!(p["palettePreset"], "none");
         assert!(p.get("docDpi").is_none(), "the document's own resolution is used: {p}");
@@ -517,6 +565,25 @@ mod tests {
         );
         let bg = doc.layers[0].id;
         assert!(preview_document(&doc, Some(bg), "filter.pixelate.dither", &p, 1).is_some());
+    }
+
+    /// Bryan's cat: a smart object away from the corner of a big picture left the preview, because its
+    /// full-size placement was used on the small copy.
+    #[test]
+    fn preview_of_a_smart_object_stays_in_place_on_a_small_copy() {
+        let mut s = photocraft_engine::Session::new();
+        s.execute("file.new", json!({"width": 400, "height": 400})).unwrap();
+        s.execute("layer.new.layer", json!({})).unwrap();
+        s.execute("select.rect", json!({"x": 240, "y": 240, "width": 120, "height": 120})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+        let st = s.active().unwrap();
+        let id = st.active_layer.unwrap();
+        assert!(matches!(st.doc.layer(id).unwrap().content, photocraft_doc::LayerContent::Smart(_)));
+        let p = preview_document(&st.doc, Some(id), "filter.blur.gaussianBlur", &json!({"radius": 2}), 4).unwrap();
+        let b = p.layer(id).unwrap().surface().unwrap().content_bounds();
+        assert!(b.x0 >= 50 && b.y0 >= 50 && b.x1 <= 100 && b.width() >= 28, "{b:?}");
     }
 
     #[test]
