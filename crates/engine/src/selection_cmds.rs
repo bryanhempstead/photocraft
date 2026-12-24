@@ -70,15 +70,13 @@ pub(crate) fn sample_rgba8(s: &Session, all_layers: bool) -> Result<(Rect, Vec<[
 }
 
 fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
+    let edge = crate::edge_cmds::param("select.magicWand", p)?;
     let (x, y) = (f(p, "x", 0.0).floor() as i32, f(p, "y", 0.0).floor() as i32);
     let (area, img) = sample_rgba8(s, b(p, "sampleAllLayers", false))?;
     let region = sel::wand_region(&img, area, (x, y), f(p, "tolerance", 32.0), b(p, "contiguous", true), b(p, "antiAlias", true));
     drop(img);
     let m = mode(p);
-    let selected = s.edit("Magic Wand", |doc, _| {
-        doc.selection = sel::combine_region(doc.selection.as_ref(), region.as_ref(), m);
-        Ok(doc.selection.is_some())
-    })?;
+    let selected = crate::edge_cmds::select(s, "Magic Wand", region.as_ref(), m, edge)?;
     Ok(json!({ "selected": selected }))
 }
 
@@ -397,7 +395,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "select.magicWand",
             "Magic Wand",
             [],
-            r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace"}"##,
+            r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace","edge":px? (see select.edge)}"##,
             has_doc,
             magic_wand
         ),

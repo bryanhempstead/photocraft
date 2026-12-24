@@ -26,6 +26,7 @@ pub mod comps_cmds;
 pub mod cutout_cmds;
 pub mod display_color;
 pub mod distort_cmds;
+pub mod edge_cmds;
 pub mod edit_cmds;
 pub mod edit_menu_cmds;
 pub mod eraser_cmds;
@@ -181,6 +182,9 @@ pub struct DocState {
     /// A floating selection (`select.float`): the cut piece and where it floats, until dropped
     /// (view state: the document is unchanged until `select.drop`).
     pub floating: Option<float_cmds::Floating>,
+    /// The selection tools' outline as found, while the selection shows it with its edge moved
+    /// (`select.edge`; tool state, not history).
+    pub selection_edge: Option<edge_cmds::SelectionEdge>,
 }
 
 impl DocState {
@@ -205,6 +209,7 @@ impl DocState {
             fx_collapsed: Vec::new(),
             show_only: None,
             floating: None,
+            selection_edge: None,
         }
     }
     /// The selected layers in bottom-to-top document order, always including the active layer.

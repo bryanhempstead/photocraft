@@ -54,7 +54,7 @@ pub fn finish_stroke(app: &mut PhotocraftApp, tool: Tool, points: &[[f64; 3]], m
             let mode = if mods.alt { "subtract" } else { "add" };
             let xy: Vec<[f64; 2]> = points.iter().map(|q| [q[0], q[1]]).collect();
             let _ = app
-                .run("select.quick", json!({"points": xy, "size": size, "mode": mode, "enhanceEdge": o.enhance_edge, "sampleAllLayers": o.sample_all_layers}));
+                .run("select.quick", json!({"points": xy, "size": size, "mode": mode, "enhanceEdge": o.enhance_edge, "sampleAllLayers": o.sample_all_layers, "edge": o.object_edge.round()}));
             return true;
         }
         _ => return false,
@@ -140,6 +140,24 @@ pub fn finish_content_aware_move(app: &mut PhotocraftApp, start: [f64; 2], end: 
     }
 }
 
+/// The selection tools' Edge option: where the selection ends, in pixels from the outline found.
+/// Changing it moves the edge of the selection there is.
+pub fn edge_field(app: &mut PhotocraftApp, ui: &mut egui::Ui, wand: bool) {
+    ui.label(egui::RichText::new(tl!("Edge")).color(crate::theme::Tokens::get(ui.ctx()).text_dim));
+    let o = &mut app.ui.tool_options;
+    let v = if wand { &mut o.wand_edge } else { &mut o.object_edge };
+    let before = v.round();
+    crate::widgets::value_field(ui, v, -50.0..=50.0, "px", 64.0)
+        .on_hover_text(tl!("Below 0 cuts in tighter, so no outline of the background is left. Above 0 reaches further out."));
+    let now = v.round();
+    if now != before && app.session.active().is_some_and(|d| d.doc.selection.is_some()) {
+        match app.run("select.edge", json!({"edge": now, "coalesce": "select-edge"})) {
+            Ok(_) => app.ui.status_error = false,
+            Err(e) => (app.ui.status, app.ui.status_error) = (e, true),
+        }
+    }
+}
+
 /// Object Selection: the dragged rectangle.
 pub fn finish_object_selection(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2], mods: egui::Modifiers) {
     let (x, y) = (start[0].min(end[0]), start[1].min(end[1]));
@@ -156,7 +174,7 @@ pub fn finish_object_selection(app: &mut PhotocraftApp, start: [f64; 2], end: [f
     };
     let _ = app.run(
         "select.object",
-        json!({"rect": [x.round(), y.round(), w.round(), h.round()], "mode": mode, "sampleAllLayers": app.ui.tool_options.sample_all_layers}),
+        json!({"rect": [x.round(), y.round(), w.round(), h.round()], "mode": mode, "sampleAllLayers": app.ui.tool_options.sample_all_layers, "edge": app.ui.tool_options.object_edge.round()}),
     );
 }
 
@@ -287,18 +305,20 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
         Tool::QuickSelection => {
             crate::widgets::checkbox(ui, &mut o.sample_all_layers, tl!("Sample All Layers"));
             crate::widgets::checkbox(ui, &mut o.enhance_edge, tl!("Enhance Edge"));
+            edge_field(app, ui, false);
             opt(ui, &crate::i18n::fmt(tl!("{key} to subtract"), &[("key", &crate::shortcuts::pretty("Alt"))]));
             crate::widgets::vline(ui, 22.0);
             if crate::widgets::secondary_button(ui, tl!("Select Subject"), 0.0).clicked() {
-                let _ = app.run("select.subject", json!({}));
+                let _ = app.run("select.subject", json!({"edge": app.ui.tool_options.object_edge.round()}));
             }
         }
         Tool::ObjectSelection => {
             crate::widgets::checkbox(ui, &mut o.sample_all_layers, tl!("Sample All Layers"));
+            edge_field(app, ui, false);
             opt(ui, tl!("Drag a rectangle around the object"));
             crate::widgets::vline(ui, 22.0);
             if crate::widgets::secondary_button(ui, tl!("Select Subject"), 0.0).clicked() {
-                let _ = app.run("select.subject", json!({}));
+                let _ = app.run("select.subject", json!({"edge": app.ui.tool_options.object_edge.round()}));
             }
         }
         _ => {}

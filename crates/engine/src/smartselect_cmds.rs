@@ -5,7 +5,7 @@
 
 use photocraft_algo::matting::{self, RefineParams};
 use photocraft_algo::segment::{Sampler, SurfaceSampler, focus, grabcut, quick, subject};
-use photocraft_algo::selection::{Region, SelectionMode, combine_region};
+use photocraft_algo::selection::{Region, SelectionMode};
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, LayerMask};
 use photocraft_geom::Rect;
 use serde_json::{Value, json};
@@ -59,18 +59,16 @@ pub(crate) fn with_doc_sampler<R>(doc: &Document, layer: Option<LayerId>, all_la
     }
 }
 
-/// Stores `region` combined with the current selection by `m` as one history step.
-fn apply(s: &mut Session, label: &str, region: Option<Region>, m: SelectionMode) -> Result<Value> {
+/// Stores `region` combined with the current selection by `m`, its edge moved by `edge` pixels
+/// (`edge_cmds`), as one history step.
+fn apply(s: &mut Session, label: &str, region: Option<Region>, m: SelectionMode, edge: Option<f32>) -> Result<Value> {
     if region.is_none() && matches!(m, SelectionMode::Add | SelectionMode::Subtract) {
         // Nothing found: leave the selection (and history) alone.
         let selected = s.active().ok_or(EngineError::NoDocument)?.doc.selection.is_some();
         return Ok(json!({ "selected": selected, "changed": false }));
     }
     let bbox = region.as_ref().map(|r| r.bbox);
-    let selected = s.edit(label, |doc, _| {
-        doc.selection = combine_region(doc.selection.as_ref(), region.as_ref(), m);
-        Ok(doc.selection.is_some())
-    })?;
+    let selected = crate::edge_cmds::select(s, label, region.as_ref(), m, edge)?;
     Ok(json!({ "selected": selected, "changed": true, "bounds": bbox.map(|r| [r.x0, r.y0, r.width() as i32, r.height() as i32]) }))
 }
 
@@ -97,12 +95,13 @@ fn quick_selection(s: &mut Session, p: &Value) -> Result<Value> {
         _ => SelectionMode::Add,
     };
     let enhance = b(p, "enhanceEdge", false);
+    let edge = crate::edge_cmds::param("select.quick", p)?;
     let region = with_sampler(s, b(p, "sampleAllLayers", false), |smp, doc| {
         let canvas = doc.bounds();
         let r = quick::quick_select(smp, canvas, &pts, size, quick::WORK_PX)?;
         if enhance { matting::refine_mask(smp, &matting::region_reader(&r), r.bbox, canvas, &ENHANCE) } else { Some(r) }
     })?;
-    apply(s, "Quick Selection", region, m)
+    apply(s, "Quick Selection", region, m, edge)
 }
 
 fn rect_param(p: &Value) -> Option<Rect> {
@@ -118,20 +117,22 @@ fn rect_param(p: &Value) -> Option<Rect> {
 }
 
 fn object_selection(s: &mut Session, p: &Value) -> Result<Value> {
+    let edge = crate::edge_cmds::param("select.object", p)?;
     let rect = rect_param(p).ok_or_else(|| bad("select.object", "needs \"rect\": [x, y, w, h]"))?;
     let region = with_sampler(s, b(p, "sampleAllLayers", false), |smp, doc| grabcut::object_select(smp, doc.bounds(), rect, 160_000))?;
-    apply(s, "Object Selection", region, mode(p, "replace"))
+    apply(s, "Object Selection", region, mode(p, "replace"), edge)
 }
 
 fn select_subject(s: &mut Session, p: &Value) -> Result<Value> {
+    let edge = crate::edge_cmds::param("select.subject", p)?;
     let region = with_sampler(s, b(p, "sampleAllLayers", true), |smp, doc| subject::select_subject(smp, doc.bounds()))?;
-    apply(s, "Select Subject", region, mode(p, "replace"))
+    apply(s, "Select Subject", region, mode(p, "replace"), edge)
 }
 
 fn focus_area(s: &mut Session, p: &Value) -> Result<Value> {
     let (range, noise) = (f(p, "range", 0.5).clamp(0.0, 1.0), f(p, "noise", 0.0).clamp(0.0, 1.0));
     let region = with_sampler(s, b(p, "sampleAllLayers", true), |smp, doc| focus::focus_area(smp, doc.bounds(), range, noise))?;
-    apply(s, "Focus Area", region, mode(p, "replace"))
+    apply(s, "Focus Area", region, mode(p, "replace"), None)
 }
 
 fn refine_params(p: &Value) -> RefineParams {
@@ -230,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "select.quick",
             "Quick Selection",
             [],
-            r##"{"points":[[x,y],…],"size":px=30,"mode":"add|subtract|replace"="add","sampleAllLayers":bool=false,"enhanceEdge":bool=false}"##,
+            r##"{"points":[[x,y],…],"size":px=30,"mode":"add|subtract|replace"="add","sampleAllLayers":bool=false,"enhanceEdge":bool=false,"edge":px? (see select.edge)}"##,
             has_doc,
             quick_selection
         ),
@@ -238,7 +239,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "select.object",
             "Object Selection",
             [],
-            r##"{"rect":[x,y,w,h],"mode":"replace|add|subtract|intersect"="replace","sampleAllLayers":bool=false}"##,
+            r##"{"rect":[x,y,w,h],"mode":"replace|add|subtract|intersect"="replace","sampleAllLayers":bool=false,"edge":px? (see select.edge)}"##,
             has_doc,
             object_selection
         ),

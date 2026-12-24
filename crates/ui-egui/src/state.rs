@@ -436,6 +436,11 @@ pub struct ToolOptions {
     pub finger_painting: bool,
     /// Quick Selection enhance edge.
     pub enhance_edge: bool,
+    /// Edge of Object and Quick Selection (`select.edge`), pixels: below 0 cuts in tighter, so a
+    /// cut-out has no rim of its old background.
+    pub object_edge: f32,
+    /// The same for the Magic Wand (often clicked on the background, so it starts at 0).
+    pub wand_edge: f32,
     /// Pen: "path" (work path) or "shape" (shape layer).
     pub vector_mode: String,
     /// Shape tools: fill with the foreground colour, stroke width (0 = none), rectangle corner
@@ -541,6 +546,8 @@ impl Default for ToolOptions {
             protect_detail: true,
             finger_painting: false,
             enhance_edge: false,
+            object_edge: -1.0,
+            wand_edge: 0.0,
             vector_mode: "path".into(),
             shape_fill: true,
             stroke_width: 0.0,
