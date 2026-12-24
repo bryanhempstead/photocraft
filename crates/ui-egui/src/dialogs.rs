@@ -75,7 +75,10 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         // Opens centred, then its top-left stays put (offset from the window's top-left, moved by
         // dragging the title bar; view state only, so egui memory): a dialog whose body grows, like
         // Layer Style switching effects, extends down and right instead of re-centring.
-        let pinned: Option<egui::Vec2> = ctx.data(|m| m.get_temp(id));
+        let dither = d.kind == DialogKind::Command && crate::dither_ui::owns(&d.fields);
+        // The dither panel starts at the right edge, over the panels, so the picture stays in view.
+        let start = dither.then(|| egui::vec2((ctx.content_rect().width() - crate::dither_ui::WIDTH - 40.0).max(0.0), 48.0));
+        let pinned: Option<egui::Vec2> = ctx.data(|m| m.get_temp(id)).or(start);
         let mut drag = egui::Vec2::ZERO;
         let mut sizing = false;
         let area = match pinned {
@@ -84,7 +87,6 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         };
         // Photoshop doesn't dim the window behind dialogs: previews must be judged at true contrast.
         let mut modal = egui::Modal::new(id).area(area).backdrop_color(egui::Color32::TRANSPARENT);
-        let dither = d.kind == DialogKind::Command && crate::dither_ui::owns(&d.fields);
         if dither {
             let edge = egui::Stroke::new(1.0, egui::Color32::from_gray(80));
             modal = modal.frame(egui::Frame::popup(&ctx.global_style()).fill(egui::Color32::BLACK).stroke(edge).inner_margin(10.0));
@@ -198,7 +200,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     }
                     // OK and Cancel stay on screen, however many settings there are.
                     let room = (ui.ctx().content_rect().height() - 170.0).max(160.0);
-                    egui::ScrollArea::vertical().max_height(room).show(ui, |ui| crate::filter_dialog::body(ui, &mut fields));
+                    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| crate::filter_dialog::body(ui, &mut fields));
                 }
                 DialogKind::Command if fields.contains_key("__form") => crate::view_cmds::form_body(ui, &mut fields),
                 DialogKind::Command => {}

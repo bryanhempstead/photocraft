@@ -30,6 +30,7 @@ const EDGE: Color32 = Color32::from_gray(98);
 const DIM: Color32 = Color32::from_gray(158);
 const LIGHT: Color32 = Color32::from_gray(238);
 
+type Stroked = &'static [&'static [(f32, f32)]];
 type Fields = Map<String, Value>;
 type Group = (&'static str, Vec<(String, String)>);
 
@@ -183,14 +184,15 @@ fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
-/// The active layer (the whole picture when it has no pixels of its own) as a one-layer document of
-/// at most twice [`THUMB`].
+/// The middle of the active layer (of the whole picture when it has no pixels of its own) as a
+/// one-layer document of at most twice [`THUMB`].
 fn small_copy(doc: &Document, active: Option<LayerId>) -> Document {
     let max = (THUMB.x as u32 * 2, THUMB.y as u32 * 2);
     let canvas = doc.bounds();
     let bounds = active.and_then(|id| doc.layer(id)).and_then(|l| l.surface()).map(|s| s.content_bounds().intersect(&canvas)).filter(|r| !r.is_empty());
     let r = bounds.unwrap_or(canvas);
-    let k = r.width().div_ceil(max.0).max(r.height().div_ceil(max.1)).max(1);
+    // Big enough to fill a thumbnail; what hangs over is cut off below.
+    let k = (r.width() / max.0).min(r.height() / max.1).max(1);
     let p = crate::proxy::proxy_document(doc, k);
     let layer = active.filter(|_| bounds.is_some()).and_then(|id| p.layer(id));
     let area = layer.and_then(|l| l.surface()).map(|s| s.content_bounds().intersect(&p.bounds())).filter(|r| !r.is_empty());
@@ -203,9 +205,12 @@ fn small_copy(doc: &Document, active: Option<LayerId>) -> Document {
         }
         _ => photocraft_compose::flatten(&p),
     };
-    let size = Size::new(buf.rect.width().max(1), buf.rect.height().max(1));
+    let (w, h) = (buf.rect.width() as usize, buf.rect.height() as usize);
+    let size = Size::new((w as u32).clamp(1, max.0), (h as u32).clamp(1, max.1));
     let mut out = Document::with_background("dither", size, ColorMode::Rgb, SampleType::U8, Color::WHITE);
-    let data: Vec<f32> = buf.px.iter().flatten().copied().collect();
+    let (cw, ch) = (size.width as usize, size.height as usize);
+    let (x0, y0) = (w.saturating_sub(cw) / 2, h.saturating_sub(ch) / 2);
+    let data: Vec<f32> = buf.px.chunks_exact(w.max(1)).skip(y0).take(ch).flat_map(|line| line.iter().skip(x0).take(cw)).flatten().copied().collect();
     if data.len() == size.width as usize * size.height as usize * 4
         && let Some(s) = out.layers.first_mut().and_then(|l| l.surface_mut())
     {
@@ -244,7 +249,7 @@ impl Shop {
         let mut params = crate::filter_dialog::params_of(f).as_object().cloned().unwrap_or_default();
         params.remove("target");
         // Dots of a size that reads on a thumbnail, whatever the picture's scale.
-        params.insert("scale".into(), json!(num(f, "scale").clamp(1.0, 3.0)));
+        params.insert("scale".into(), json!(num(f, "scale").clamp(1.0, 2.0)));
         params.insert("inputDpi".into(), json!(300));
         Shop { thumbs, source, params, until: crate::gpu_canvas::now_ms() + 12.0 }
     }
@@ -336,7 +341,7 @@ fn number(ui: &mut Ui, f: &mut Fields, name: &str, key: &str, (lo, hi, default):
     let resp = row(ui, name, tip, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(50.0, ROW - 6.0), Sense::hover());
         ui.painter().rect(r, 4.0, PICK_FILL, Stroke::new(1.0, EDGE), StrokeKind::Inside);
-        let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 3.0))));
+        let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 3.0)).translate(vec2(0.0, -2.0))));
         let vis = &mut field.style_mut().visuals;
         vis.override_text_color = Some(LIGHT);
         vis.extreme_bg_color = PICK_FILL;
@@ -363,6 +368,7 @@ fn chevron(ui: &Ui, c: Pos2) {
 }
 
 /// A drop-down whose list shows every option as a thumbnail. `with` gives the settings that show one.
+#[allow(clippy::too_many_arguments)]
 fn picker(ui: &mut Ui, shop: &Shop, f: &mut Fields, name: &str, key: &str, groups: &[Group], tip: &str, with: &dyn Fn(&str) -> Vec<(&'static str, Value)>) {
     let cur = match f.get(key) {
         Some(Value::String(s)) => s.clone(),
@@ -389,7 +395,8 @@ fn picker(ui: &mut Ui, shop: &Shop, f: &mut Fields, name: &str, key: &str, group
             let n: usize = groups.iter().map(|g| g.1.len()).sum();
             let across = ACROSS.min(n.max(1));
             ui.set_width(across as f32 * (THUMB.x + gap) + 8.0);
-            egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.6).max(160.0)).show(ui, |ui| {
+            let tall = (ui.ctx().content_rect().height() * 0.6).max(160.0);
+            egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).show(ui, |ui| {
                 for (title, options) in groups {
                     if !title.is_empty() {
                         ui.label(egui::RichText::new(tl!(title)).font(mono(10.5)).color(DIM));
@@ -602,8 +609,8 @@ fn wordmark(ui: &mut Ui) -> egui::Vec2 {
     const O: &[(f32, f32)] = &[(1.0, 3.0), (3.0, 3.0), (4.0, 4.0), (4.0, 8.0), (3.0, 9.0), (1.0, 9.0), (0.0, 8.0), (0.0, 4.0), (1.0, 3.0)];
     const N: &[(f32, f32)] = &[(0.0, 9.0), (0.0, 3.0), (3.0, 3.0), (4.0, 4.0), (4.0, 9.0)];
     const E: &[(f32, f32)] = &[(0.0, 6.0), (4.0, 6.0), (4.0, 4.0), (3.0, 3.0), (1.0, 3.0), (0.0, 4.0), (0.0, 8.0), (1.0, 9.0), (4.0, 9.0)];
-    const T: &[&[(f32, f32)]] = &[&[(0.8, 1.0), (0.8, 8.0), (1.8, 9.0), (3.0, 9.0)], &[(0.0, 3.0), (3.0, 3.0)]];
-    let letters: [(f32, &[&[(f32, f32)]]); 10] = [
+    const T: Stroked = &[&[(0.8, 1.0), (0.8, 8.0), (1.8, 9.0), (3.0, 9.0)], &[(0.0, 3.0), (3.0, 3.0)]];
+    let letters: [(f32, Stroked); 10] = [
         (4.0, &[&[(4.0, 0.0), (4.0, 9.0), (1.0, 9.0), (0.0, 8.0), (0.0, 4.0), (1.0, 3.0), (4.0, 3.0)]]),
         (0.0, &[&[(0.0, 3.0), (0.0, 9.0)], &[(0.0, 0.2), (0.0, 1.2)]]),
         (3.0, T),
@@ -686,7 +693,8 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut Ui, f: &mut Fields) -> (egui::Vec2
     }
     let shop = Shop::new(app, ui.ctx(), f);
     let room = (ui.ctx().content_rect().height() - 176.0).max(200.0);
-    egui::ScrollArea::vertical().max_height(room).show(ui, |ui| settings(app, ui, f, &shop));
+    // A popup offers only its last height: ask for the room there is.
+    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| settings(app, ui, f, &shop));
     (drag, done)
 }
 
