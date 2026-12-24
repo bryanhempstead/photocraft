@@ -13,7 +13,8 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no document".into())
 }
 
-/// Layers with visible pixels at (x, y), topmost first (hidden layers and hidden groups skipped).
+/// Layers with visible pixels at (x, y), topmost first (hidden layers and hidden groups skipped, and
+/// what an artboard cuts off: a sky wider than its board isn't there on the next board).
 pub fn layers_at(doc: &Document, x: i32, y: i32) -> Vec<LayerId> {
     // A 1×1 read at i32::MAX would be an empty rect (huge `x` params saturate there).
     if x.checked_add(1).is_none() || y.checked_add(1).is_none() {
@@ -27,6 +28,10 @@ pub fn layers_at(doc: &Document, x: i32, y: i32) -> Vec<LayerId> {
             continue;
         }
         if matches!(l.content, LayerContent::Group(_) | LayerContent::Adjustment(_)) {
+            continue;
+        }
+        let board = doc.artboard_of(l.id).and_then(|b| doc.layer(b)).and_then(|b| b.artboard());
+        if board.is_some_and(|b| b.rect.intersect(&Rect::from_xywh(x, y, 1, 1)).is_empty()) {
             continue;
         }
         let alpha = match &l.content {

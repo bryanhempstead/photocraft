@@ -187,3 +187,96 @@ fn the_toolbar_is_one_column_at_laptop_height() {
     h.run_steps(3);
     assert!(h.state().last_canvas_rect.left() > one + 20.0);
 }
+
+/// Boards A (0..100) and B (1900..2000) with a painted square in A; zoomed in on A.
+fn boards() -> (Harness<'static, PhotocraftApp>, photocraft_doc::LayerId, photocraft_doc::LayerId, photocraft_doc::LayerId) {
+    let mut h = harness(0);
+    let app = h.state_mut();
+    app.run("file.new", json!({"width": 2000, "height": 100, "background": "transparent"})).unwrap();
+    let mut board =
+        |x: i32| photocraft_doc::LayerId(app.run("layer.new.artboard", json!({"name": "B", "rect": [x, 0, 100, 100]})).unwrap()["layer"].as_u64().unwrap());
+    let (a, b) = (board(0), board(1900));
+    app.run("layer.select", json!({"layer": a.0})).unwrap();
+    app.run("layer.new.layer", json!({"name": "sq"})).unwrap();
+    let sq = app.session.active().unwrap().active_layer.unwrap();
+    app.session
+        .edit("paint", |doc, _| {
+            doc.layer_mut(sq).unwrap().surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(20, 20, 80, 80), &[1.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    app.sync_views();
+    app.ui.tool = crate::state::Tool::Move;
+    app.ui.extras.snap = false;
+    h.run_steps(4);
+    let i = h.state().session.active_index().unwrap();
+    let v = &mut h.state_mut().ui.views[i];
+    (v.zoom, v.center) = (2.0, [50.0, 50.0]);
+    h.run_steps(3);
+    (h, a, b, sq)
+}
+
+fn row_of(h: &Harness<'static, PhotocraftApp>, id: photocraft_doc::LayerId) -> Option<Rect> {
+    crate::layer_row_ui::recorded(&h.ctx).iter().find(|r| r.layer == id.0).map(|r| r.row)
+}
+
+fn board_of(h: &Harness<'static, PhotocraftApp>, id: photocraft_doc::LayerId) -> Option<photocraft_doc::LayerId> {
+    h.state().session.active().unwrap().doc.artboard_of(id)
+}
+
+#[test]
+fn a_layer_dropped_anywhere_on_an_artboard_row_goes_into_it() {
+    for f in [0.1, 0.5, 0.9] {
+        let (mut h, a, b, sq) = boards();
+        assert_eq!(board_of(&h, sq), Some(a));
+        let (from, to) = (row_of(&h, sq).unwrap(), row_of(&h, b).unwrap());
+        drag(&mut h, from.center(), pos2(to.center().x, to.top() + to.height() * f));
+        assert_eq!(board_of(&h, sq), Some(b), "dropped at {f} of the row");
+    }
+}
+
+#[test]
+fn holding_a_drag_at_the_canvas_edge_scrolls_to_the_next_artboard() {
+    let (mut h, a, b, sq) = boards();
+    let i = h.state().session.active_index().unwrap();
+    let canvas = h.state().last_canvas_rect;
+    let from = canvas.center();
+    pointer(&mut h, from, None);
+    pointer(&mut h, from, Some((PointerButton::Primary, true)));
+    pointer(&mut h, from + vec2(30.0, 0.0), None);
+    h.run_steps(10);
+    assert_eq!(h.state().ui.views[i].center, [50.0, 50.0], "no scrolling away from the edges");
+    let edge = pos2(canvas.right() - 24.0, from.y);
+    pointer(&mut h, edge, None);
+    let mut left = 4000;
+    while h.state().ui.views[i].center[0] < 1900.0 && left > 0 {
+        h.run_steps(1);
+        left -= 1;
+    }
+    assert!(left > 0, "scrolled to {:?}", h.state().ui.views[i].center);
+    assert_eq!(board_of(&h, sq), Some(a), "nothing is committed while it is held");
+    // Back off the edge over board B: the scrolling stops there.
+    let at = h.state().ui.views[i].center;
+    let over = from + vec2((1950.0 - at[0]) * 2.0, 0.0);
+    pointer(&mut h, over, None);
+    pointer(&mut h, over, Some((PointerButton::Primary, false)));
+    h.run_steps(3);
+    assert_eq!(h.state().ui.views[i].center, at);
+    assert_eq!(board_of(&h, sq), Some(b));
+}
+
+#[test]
+fn clicking_the_active_object_opens_its_closed_artboard_in_the_layers_panel() {
+    let (mut h, a, _, sq) = boards();
+    h.state_mut().run("layer.setExpanded", json!({"layer": a.0, "expanded": false})).unwrap();
+    h.run_steps(3);
+    assert!(row_of(&h, sq).is_none(), "its artboard is closed");
+    let c = h.state().last_canvas_rect.center();
+    pointer(&mut h, c, None);
+    pointer(&mut h, c, Some((PointerButton::Primary, true)));
+    pointer(&mut h, c, Some((PointerButton::Primary, false)));
+    h.run_steps(4);
+    assert_eq!(h.state().session.active().unwrap().active_layer, Some(sq));
+    let r = row_of(&h, sq).expect("its row is listed");
+    assert!(column(&h).contains_rect(r));
+}

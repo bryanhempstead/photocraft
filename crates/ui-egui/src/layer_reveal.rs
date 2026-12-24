@@ -3,7 +3,8 @@
 //! commands, ⌥[ / ⌥], undo, automation), its closed parent groups open (`layer.setExpanded`)
 //! and the panel scrolls just enough to show its row, unless the row is already in view.
 //!
-//! Only a change of the active layer reveals: closing the group that holds it, or scrolling
+//! A click that picks a layer on the canvas ([`pick_at`]) shows its row even when it was already the
+//! active one. Otherwise only a change of the active layer reveals: closing the group that holds it, or scrolling
 //! away, is left alone until the next change.
 
 use egui::{Rect, pos2};
@@ -16,20 +17,29 @@ use crate::PhotocraftApp;
 #[derive(Clone, Copy, PartialEq)]
 struct Seen(usize, Option<LayerId>);
 
+/// `layer.pickAt` for a click on the canvas; the Layers panel then shows the picked layer's row.
+pub(crate) fn pick_at(app: &mut PhotocraftApp, params: serde_json::Value) -> Result<(), String> {
+    let hit = app.run("layer.pickAt", params)?;
+    app.reveal_active |= hit.get("layer").is_some_and(|l| !l.is_null());
+    Ok(())
+}
+
 fn seen_id() -> egui::Id {
     egui::Id::new("layers-reveal-seen")
 }
 
 /// Called once per Layers panel frame, before its rows are listed. When the active layer
-/// changed since the last frame, opens its closed parent groups and returns it: the row to
+/// changed since the last frame (or was clicked), opens its closed parent groups and returns it: the row to
 /// scroll into view (see [`scroll_to_row`]). The first frame of a document only records it.
 pub fn track(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<LayerId> {
+    let clicked = std::mem::take(&mut app.reveal_active);
     let index = app.session.active_index()?;
     let active = app.session.active()?.active_layer;
     let now = Seen(index, active);
     let before = ctx.data(|d| d.get_temp::<Seen>(seen_id()));
     ctx.data_mut(|d| d.insert_temp(seen_id(), now));
     match before {
+        _ if clicked => {}
         Some(Seen(i, prev)) if i == index && prev != active => {}
         _ => return None,
     }

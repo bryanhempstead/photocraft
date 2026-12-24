@@ -1724,9 +1724,10 @@ fn drag_autoscroll(ui: &egui::Ui) {
     let view = ui.clip_rect();
     let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| view.x_range().contains(p.x)) else { return };
     let zone = ZONE.min(view.height() / 4.0).max(1.0);
-    let v = if p.y < view.top() + zone && p.y > view.top() - 2.0 * ZONE {
+    // Past the list too, except over the footer's buttons, which take drops themselves.
+    let v = if p.y < view.top() + zone {
         (view.top() + zone - p.y) / zone
-    } else if p.y > view.bottom() - zone && p.y < view.bottom() + 6.0 {
+    } else if p.y > view.bottom() - zone && !(view.bottom() + 6.0..view.bottom() + 38.0).contains(&p.y) {
         -(p.y - (view.bottom() - zone)) / zone
     } else {
         return;
@@ -2587,12 +2588,15 @@ fn brush_preset_chip(
 }
 
 /// Drag a layer row to reorder: drop on the upper/lower half to place above/below, or on the middle
-/// of a group to move into it. One `layer.moveTo` command (one undo step).
+/// of a group to move into it. A layer dropped anywhere on an artboard's row goes into the artboard. One `layer.moveTo` command (one undo step).
 fn layer_drag_and_drop(ctx: &egui::Context, ui: &egui::Ui, l: &Layer, rect: Rect, resp: &egui::Response, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get(ctx);
     let key = egui::Id::new("layer-drag");
     if resp.drag_started() {
-        ctx.data_mut(|d| d.insert_temp(key, l.id.0));
+        ctx.data_mut(|d| {
+            d.insert_temp(key, l.id.0);
+            d.insert_temp(key.with("board"), l.artboard().is_some());
+        });
     }
     let Some(dragged) = ctx.data(|d| d.get_temp::<u64>(key)) else { return };
     let pointer = ctx.input(|i| i.pointer.interact_pos());
@@ -2609,7 +2613,8 @@ fn layer_drag_and_drop(ctx: &egui::Context, ui: &egui::Ui, l: &Layer, rect: Rect
         return;
     }
     let f = (p.y - rect.top()) / rect.height();
-    let position = if l.is_group() && (0.3..0.7).contains(&f) {
+    let board = ctx.data(|d| d.get_temp::<bool>(key.with("board"))).unwrap_or(false);
+    let position = if (l.artboard().is_some() && !board) || (l.is_group() && (0.3..0.7).contains(&f)) {
         "into"
     } else if f < 0.5 {
         "above"

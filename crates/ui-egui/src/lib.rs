@@ -337,6 +337,8 @@ pub struct PhotocraftApp {
     last_stroke_end: Option<(DocId, [f64; 2])>,
     /// Control+Alt-drag brush resize in progress (`brush_resize`, #231).
     pub(crate) brush_resize: Option<brush_resize::Resize>,
+    /// A layer was just clicked on the canvas: the Layers panel shows its row (`layer_reveal`).
+    pub(crate) reveal_active: bool,
     /// A ⌘⌥⌃-click layer pick is in progress; its drag and release are swallowed (`quick_pick`).
     pub(crate) quick_pick: bool,
     /// The next tool `Down` is an Alt+right-drag that resizes the brush (#297). `tool_event`
@@ -489,6 +491,7 @@ impl PhotocraftApp {
             defer_live_stroke: false,
             last_stroke_end: None,
             brush_resize: None,
+            reveal_active: false,
             quick_pick: false,
             brush_resize_armed: false,
             alt_sampling: false,

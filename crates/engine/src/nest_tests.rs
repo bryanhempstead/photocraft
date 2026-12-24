@@ -172,3 +172,22 @@ fn odd_views_are_ignored() {
         assert!(s.execute("edit.paste", json!({"view": v})).is_ok());
     }
 }
+
+/// Bryan's sky: a layer painted wider than its artboard isn't what a click on another board hits.
+#[test]
+fn a_click_ignores_what_an_artboard_cuts_off() {
+    let (mut s, a, b, sq) = session();
+    s.select_layer(b).unwrap();
+    run(&mut s, "layer.new.layer", json!({"name": "sky"}));
+    let sky = active(&s);
+    s.edit("paint", |doc, _| {
+        doc.layer_mut(sky).unwrap().surface_mut().unwrap().fill_rect(Rect::new(0, 0, 400, 100), &[0.0, 0.0, 1.0, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((board(&s, sq), board(&s, sky)), (Some(a), Some(b)));
+    let mut at = |x: i32| run(&mut s, "layer.pickAt", json!({"x": x, "y": 20, "select": false}))["layer"].clone();
+    assert_eq!(at(20), json!(sq.0), "the square on A, not B's sky over it");
+    assert_eq!(at(250), json!(sky.0));
+    assert_eq!(at(150), Value::Null, "between the boards there is nothing");
+}

@@ -294,6 +294,33 @@ fn feed_live_stroke(app: &mut PhotocraftApp) {
     }
 }
 
+/// Holding a drag at the canvas edge (or past it) scrolls the view that way, faster the further out
+/// it is: the scroll speed in points per second. Only towards an edge the drag moved closer to, so
+/// grabbing something that already lies at the edge doesn't scroll.
+fn edge_scroll(rect: Rect, from: Pos2, at: Pos2) -> Vec2 {
+    const ZONE: f32 = 32.0;
+    const SPEED: f32 = 900.0;
+    let axis = |lo: f32, hi: f32, from: f32, at: f32| {
+        let zone = ZONE.min((hi - lo) / 4.0).max(1.0);
+        if at > hi - zone && at > from {
+            (at - (hi - zone)) / zone
+        } else if at < lo + zone && at < from {
+            (at - (lo + zone)) / zone
+        } else {
+            0.0
+        }
+        .clamp(-1.5, 1.5)
+            * SPEED
+    };
+    vec2(axis(rect.left(), rect.right(), from.x, at.x), axis(rect.top(), rect.bottom(), from.y, at.y))
+}
+
+/// Tools whose drags scroll the canvas at its edge: those that move, frame or draw a shape. Not the
+/// painting tools (a stroke would run on by itself), nor those that move the view.
+fn scrolls_at_edge(tool: Tool) -> bool {
+    !freehand_tool(tool) && !matches!(tool, Tool::Hand | Tool::Zoom | Tool::Crop | Tool::Eyedropper)
+}
+
 /// Tools whose gesture follows a freehand path (a polyline of the input points), so every pointer
 /// sample the OS delivered improves the result. Other tools are driven by the pointer's latest
 /// position (endpoints, anchors, guides), so feeding them a whole frame's moves only repeats work.
@@ -1918,6 +1945,21 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
             feed_live_stroke(app);
             crate::magnetic_lasso_ui::flush(app);
         }
+        // The next frame's move event then carries what is dragged along with the view.
+        if buttons.dragged
+            && !buttons.stopped
+            && scrolls_at_edge(tool)
+            && let (Some(from), Some(at)) = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()))
+        {
+            let v = edge_scroll(rect, from, at) * ui.input(|i| i.stable_dt).min(0.05) / view.zoom;
+            if v != Vec2::ZERO {
+                // Up to the document's edge; a view already past it is left where it is.
+                let step = |c: f32, d: f32, size: u32| if d > 0.0 { (c + d).min((size as f32).max(c)) } else { (c + d).max(0.0_f32.min(c)) };
+                view.center[0] = step(view.center[0], if flip { -v.x } else { v.x }, doc.size.width);
+                view.center[1] = step(view.center[1], v.y, doc.size.height);
+                ctx.request_repaint();
+            }
+        }
         if buttons.stopped {
             let p = response.interact_pointer_pos().map(|p| xf.to_doc(p)).or_else(|| app.drag.as_ref().and_then(|d| d.points.last().map(|q| [q[0], q[1]])));
             if let Some(d) = p {
@@ -2542,7 +2584,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             if app.ui.tool_options.move_auto_select != mods.command {
                 let target = app.ui.tool_options.move_target.clone();
                 let mode = if mods.shift { "add" } else { "replace" };
-                let _ = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "mode": mode}));
+                let _ = crate::layer_reveal::pick_at(app, json!({"x": x, "y": y, "target": target, "mode": mode}));
             }
         }
         ToolEvent::Move { x, y, .. } => {

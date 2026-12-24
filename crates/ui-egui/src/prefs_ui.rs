@@ -114,6 +114,10 @@ pub fn load(app: &mut PhotocraftApp) {
         app.ui.status = format!("Color Settings: using Photoshop's ({})", ps["workingCmyk"].as_str().unwrap_or("working spaces"));
     }
     crate::dock::restore(app);
+    // The Photoshop workspace starts on the arrow: the first click picks a layer, not paints.
+    if app.services.load_prefs.is_some() && app.ui.dock.joined {
+        app.ui.tool = crate::state::Tool::Move;
+    }
     app.sync_recent();
     app.prefs_rt.saved_rev = app.session.prefs.rev();
     app.prefs_rt.saved_value = Some(app.session.prefs_value());
