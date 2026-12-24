@@ -1,0 +1,189 @@
+//! The Photoshop workspace: one Color … Layers column, an icon rail that opens the other panels.
+
+use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
+use egui_kittest::Harness;
+use serde_json::json;
+
+use super::*;
+
+fn harness(layers: usize) -> Harness<'static, PhotocraftApp> {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    for _ in 0..layers {
+        app.run("layer.new.layer", json!({})).unwrap();
+    }
+    app.sync_views();
+    app.ui.theme = crate::theme::ThemeKind::ProMedium;
+    app.ui.workspace = PHOTOSHOP.into();
+    crate::menus::apply_workspace(&mut app);
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|cc| {
+        PhotocraftApp::setup_context(&cc.egui_ctx, app.ui.theme);
+        app
+    });
+    h.run_steps(5);
+    h
+}
+
+fn column(h: &Harness<'static, PhotocraftApp>) -> Rect {
+    last_rects(&h.ctx).first().map(|r| r.1).expect("the column is drawn")
+}
+
+fn pointer(h: &mut Harness<'static, PhotocraftApp>, pos: Pos2, button: Option<(PointerButton, bool)>) {
+    h.event(match button {
+        Some((button, pressed)) => Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE },
+        None => Event::PointerMoved(pos),
+    });
+    h.run_steps(1);
+}
+
+fn drag(h: &mut Harness<'static, PhotocraftApp>, from: Pos2, to: Pos2) {
+    pointer(h, from, None);
+    pointer(h, from, Some((PointerButton::Primary, true)));
+    for i in 1..=6 {
+        pointer(h, from + (to - from) * (i as f32 / 6.0), None);
+    }
+    pointer(h, to, Some((PointerButton::Primary, false)));
+    h.run_steps(3);
+}
+
+fn invoke(h: &mut Harness<'static, PhotocraftApp>, id: &str) {
+    let ctx = h.ctx.clone();
+    crate::menus::invoke(h.state_mut(), &ctx, id, json!({})).unwrap();
+    h.run_steps(3);
+}
+
+#[test]
+fn layers_fills_one_column_whose_left_edge_resizes_it() {
+    let mut h = harness(3);
+    let r = column(&h);
+    assert!(r.height() > 750.0, "{r:?}");
+    assert_eq!(last_strips(&h.ctx)[0].tabs.len(), 5, "Color, Swatches, Gradients, Patterns, Layers");
+    for dx in [-200.0, 260.0] {
+        let before = column(&h);
+        let edge = pos2(before.left() - 2.0, 500.0);
+        drag(&mut h, edge, edge + vec2(dx, 0.0));
+        let now = column(&h);
+        assert!((before.width() - now.width() - dx).abs() < 12.0, "{dx}: {before:?} -> {now:?}");
+    }
+}
+
+#[test]
+fn layers_can_be_closed_and_brought_back() {
+    let mut h = harness(1);
+    invoke(&mut h, "window.panel.layers");
+    assert!(!h.state().ui.panels.layers);
+    assert_eq!(last_strips(&h.ctx)[0].tabs.len(), 4);
+    invoke(&mut h, "window.panel.layers");
+    assert!(joined_showing(h.state(), Group::Layers, 0));
+    // Collapsed to icons, the canvas gets the room and Layers opens beside the rail.
+    let wide = h.state().last_canvas_rect.width();
+    h.state_mut().ui.dock.iconic = true;
+    h.run_steps(3);
+    assert!(h.state().last_canvas_rect.width() > wide + 200.0);
+    invoke(&mut h, "window.panel.layers");
+    assert_eq!(h.state().ui.dock.flyout, Some((Group::Layers, 0)));
+    invoke(&mut h, "window.panel.layers");
+    assert_eq!(h.state().ui.dock.flyout, None);
+}
+
+#[test]
+fn right_clicking_the_tabs_opens_the_menu_with_close() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(1);
+    let tab = last_strips(&h.ctx)[0].tabs[4].1.center();
+    pointer(&mut h, tab, None);
+    pointer(&mut h, tab, Some((PointerButton::Secondary, true)));
+    pointer(&mut h, tab, Some((PointerButton::Secondary, false)));
+    h.run_steps(4);
+    h.get_by_label("Close Layers").click();
+    h.run_steps(4);
+    assert!(!h.state().ui.panels.layers);
+}
+
+#[test]
+fn every_other_panel_opens_beside_the_rail() {
+    let mut h = harness(1);
+    let canvas = h.state().last_canvas_rect;
+    for (id, want) in [
+        ("window.panel.properties", (Group::Properties, 0)),
+        ("window.panel.adjustments", (Group::Properties, 1)),
+        ("window.panel.history", (Group::History, 0)),
+        ("window.panel.actions", (Group::History, 1)),
+        ("window.panel.channels", (Group::Layers, 1)),
+        ("window.panel.paths", (Group::Layers, 2)),
+        ("window.panel.character", (Group::Character, 0)),
+        ("window.panel.navigator", (Group::Navigator, 0)),
+    ] {
+        invoke(&mut h, id);
+        assert_eq!(h.state().ui.dock.flyout, Some(want), "{id}");
+        assert_eq!(crate::menus::checked(h.state(), id), Some(true), "{id}");
+        assert!(joined_showing(h.state(), Group::Layers, 0), "{id}: Layers stays");
+        assert_eq!(h.state().last_canvas_rect, canvas, "{id}: over the canvas, nothing moves");
+    }
+    invoke(&mut h, "window.panel.swatches");
+    assert!(h.state().ui.dock.color_front && !joined_showing(h.state(), Group::Layers, 0));
+}
+
+#[test]
+fn an_older_remembered_layout_moves_to_the_photoshop_workspace_once() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs.edit(|p| p.panel_layout = json!({"workspace": "Essentials", "panels": Panels::default(), "dock": {"collapsed": []}}));
+    restore(&mut app);
+    assert!(app.ui.dock.joined && app.ui.workspace == PHOTOSHOP);
+    crate::workspace_ui::menu(&mut app, "window.workspace.select", &json!({"name": "Essentials"})).unwrap().unwrap();
+    assert!(!app.ui.dock.joined);
+    let now = snapshot(&app);
+    app.session.prefs.edit(|p| p.panel_layout = now);
+    restore(&mut app);
+    assert!(!app.ui.dock.joined, "a choice made since is kept");
+}
+
+#[test]
+fn holding_a_dragged_layer_at_the_bottom_scrolls_the_list() {
+    let mut h = harness(60);
+    let row = |h: &Harness<'static, PhotocraftApp>, n: usize| {
+        let id = h.state().session.active().unwrap().doc.layers[n].id.0;
+        crate::layer_row_ui::recorded(&h.ctx).iter().find(|r| r.layer == id).map(|r| r.row)
+    };
+    let r = column(&h);
+    let top = row(&h, 60).expect("the top layer is in view");
+    assert!(row(&h, 0).is_none_or(|b| b.top() > r.bottom()), "the bottom layer starts out of view");
+    let hold = pos2(top.center().x, r.bottom() - 60.0);
+    pointer(&mut h, top.center(), None);
+    pointer(&mut h, top.center(), Some((PointerButton::Primary, true)));
+    pointer(&mut h, top.center() + vec2(0.0, 30.0), None);
+    pointer(&mut h, hold, None);
+    h.run_steps(240);
+    let bottom = row(&h, 0).expect("scrolled to the bottom layer");
+    assert!(bottom.bottom() < r.bottom(), "{bottom:?} in {r:?}");
+    // Dropped there, it lands at the bottom of the stack; then the top edge scrolls back up.
+    let dragged = h.state().session.active().unwrap().doc.layers[60].id;
+    let at = row(&h, 2).unwrap().center();
+    pointer(&mut h, at, None);
+    pointer(&mut h, at, Some((PointerButton::Primary, false)));
+    h.run_steps(3);
+    let pos = h.state().session.active().unwrap().doc.layers.iter().position(|l| l.id == dragged).unwrap();
+    assert!(pos <= 5, "dropped near the bottom: {pos}");
+}
+
+#[test]
+fn v_picks_the_move_tool_and_shows_the_plain_arrow() {
+    let mut h = harness(1);
+    h.state_mut().ui.tool = crate::state::Tool::Brush;
+    h.key_press(egui::Key::V);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, crate::state::Tool::Move);
+    let c = h.state().last_canvas_rect.center();
+    pointer(&mut h, c, None);
+    h.run_steps(2);
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default);
+}
+
+#[test]
+fn the_toolbar_is_one_column_at_laptop_height() {
+    let mut h = harness(1);
+    let one = h.state().last_canvas_rect.left();
+    h.state_mut().ui.dock.wide_toolbar = true;
+    h.run_steps(3);
+    assert!(h.state().last_canvas_rect.left() > one + 20.0);
+}

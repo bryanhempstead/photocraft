@@ -1640,7 +1640,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         let t = crate::theme::Tokens::get(&ctx);
         let pasteboard = crate::prefs_ui::pasteboard_color(app);
         let dot_tex = dots(&ctx, &t);
-        for r in crate::artboard_ui::pasteboard_rects(&xf, &doc) {
+        for r in crate::artboard_ui::pasteboard_rects(&xf, &doc, &crate::artboard_ui::loose_selected(app, idx)) {
             let r = r.intersect(rect);
             if !r.is_positive() {
                 continue;
@@ -2073,7 +2073,9 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
                 {
                     egui::CursorIcon::Crosshair
                 }
-                Tool::Move => egui::CursorIcon::Move,
+                // Photoshop's arrow, not the four-way cross; ⌥ (drag a copy) adds the plus.
+                Tool::Move if alt => egui::CursorIcon::Copy,
+                Tool::Move => egui::CursorIcon::Default,
                 Tool::Hand => {
                     if response.dragged() {
                         egui::CursorIcon::Grabbing

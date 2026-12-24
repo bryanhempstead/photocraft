@@ -53,10 +53,20 @@ fn slot_tool(ui: &egui::Ui, current: Tool, slot: &[Tool], key: egui::Id) -> Tool
 
 pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let (w1, bx, m) = if t.pro { (40.0, 30.0, 5i8) } else { (50.0, 36.0, 7i8) };
+    let (w1, mut bx, m) = if t.pro { (40.0, 30.0, 5i8) } else { (50.0, 36.0, 7i8) };
     // Photoshop switches to a double-column toolbar only when one column doesn't fit.
     let slots: usize = TOOL_SECTIONS.iter().map(|g| g.len()).sum();
-    let double = toolbar_needs_double(slots, TOOL_SECTIONS.len(), bx, t.pro, ui.available_rect_before_wrap().height());
+    let height = ui.available_rect_before_wrap().height();
+    let needs_double = |bx: f32| toolbar_needs_double(slots, TOOL_SECTIONS.len(), bx, t.pro, height);
+    // One column as long as the buttons still fit at Photoshop's size; its » picks two.
+    while t.pro && !app.ui.dock.wide_toolbar && bx > 24.0 && needs_double(bx) {
+        bx -= 1.0;
+    }
+    let forced = needs_double(bx);
+    if forced && t.pro {
+        bx = 30.0;
+    }
+    let double = forced || (t.pro && app.ui.dock.wide_toolbar);
     let w = if double { w1 + bx + 2.0 } else { w1 };
     egui::Panel::left("toolbar").resizable(false).exact_size(w).frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(m, 8))).show(
         ui,
@@ -65,8 +75,11 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 let r = ui.max_rect();
                 ui.painter().line_segment([r.right_top() + vec2(m as f32, -8.0), r.right_bottom() + vec2(m as f32, 8.0)], Stroke::new(1.0, t.separator));
                 // collapse chevrons like Photoshop's toolbar header
-                let (cr, _) = ui.allocate_exact_size(vec2(bx, 14.0), Sense::hover());
-                icons::paint(ui, cr, "chevrons-right", 11.0, t.text_faint);
+                let (cr, resp) = ui.allocate_exact_size(vec2(bx, 14.0), Sense::click());
+                icons::paint(ui, cr, if double { "chevrons-left" } else { "chevrons-right" }, 11.0, if resp.hovered() { t.text } else { t.text_faint });
+                if resp.on_hover_text(tl!("One or two columns")).clicked() {
+                    app.ui.dock.wide_toolbar = !app.ui.dock.wide_toolbar;
+                }
                 ui.add_space(4.0);
             }
             // Subtle violet wash at the bottom of the toolbar.
@@ -347,6 +360,7 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     let opts = [
                         // Keys stay English (`apply_workspace` matches them); the dropdown
                         // shows the labels in the UI language.
+                        (crate::dock::PHOTOSHOP.to_string(), tl!("Photoshop")),
                         ("Essentials".to_string(), tl!("Essentials")),
                         ("Photography".to_string(), tl!("Photography")),
                         ("Painting".to_string(), tl!("Painting")),
@@ -1002,6 +1016,9 @@ pub fn status_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 pub fn right_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    if app.ui.dock.joined {
+        return joined_dock(app, ui, &t);
+    }
     let p = app.ui.panels.clone();
     if t.pro {
         dock_panels(app, ui, &p, &t);
@@ -1038,8 +1055,44 @@ pub fn right_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::dock::persist(app, ui.ctx());
 }
 
+/// The Photoshop workspace: the Color … Layers column, and the icon rail that opens every other
+/// panel beside itself.
+fn joined_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    if !app.ui.dock.iconic && (app.ui.panels.color || app.ui.panels.layers) {
+        dock_column(ui, t, "dock-joined", 344.0, |ui| crate::dock::show_column(app, ui, dock_body));
+    }
+    let rail = egui::Panel::right("rail")
+        .resizable(false)
+        .exact_size(36.0)
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(4, 6)))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .auto_shrink([false, false])
+                .show(ui, |ui| crate::dock::joined_rail(app, ui, 28.0));
+        })
+        .response
+        .rect;
+    ui.painter().vline(rail.left() + 0.5, rail.y_range(), Stroke::new(1.0, t.separator));
+    let ctx = ui.ctx().clone();
+    crate::dock::flyout(app, &ctx, rail, dock_body);
+    crate::dock::persist(app, &ctx);
+}
+
+/// The resizable right column: drag its left edge. It leaves the canvas some room.
+fn dock_column(ui: &mut egui::Ui, t: &Tokens, id: &'static str, default: f32, body: impl FnOnce(&mut egui::Ui)) {
+    let max = (ui.available_width() - 240.0).clamp(*DOCK_WIDTH.start(), *DOCK_WIDTH.end());
+    let mut panel = egui::Panel::right(id).resizable(true).default_size(default).size_range(*DOCK_WIDTH.start()..=max);
+    if let Some(w) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(dock_width_id())) {
+        panel = panel.exact_size(w);
+    }
+    let margin = if t.pro { 2 } else { 8 };
+    panel.frame(egui::Frame::NONE.fill(t.dock).inner_margin(egui::Margin::same(margin))).show(ui, body);
+}
+
 /// The right dock's width range (points).
-const DOCK_WIDTH: std::ops::RangeInclusive<f32> = 250.0..=520.0;
+const DOCK_WIDTH: std::ops::RangeInclusive<f32> = 220.0..=900.0;
 
 fn dock_width_id() -> egui::Id {
     egui::Id::new("dock-width-request")
@@ -1068,15 +1121,8 @@ fn dock_panels(app: &mut PhotocraftApp, ui: &mut egui::Ui, p: &crate::state::Pan
     if shown.is_empty() {
         return;
     }
-    let margin = if t.pro { 2 } else { 8 };
-    let mut panel = egui::Panel::right("dock").resizable(true).default_size(if t.pro { 290.0 } else { 300.0 }).size_range(DOCK_WIDTH);
-    if let Some(w) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(dock_width_id())) {
-        panel = panel.exact_size(w);
-    }
-    panel.frame(egui::Frame::NONE.fill(t.dock).inner_margin(egui::Margin::same(margin))).show(ui, |ui| {
-        // Groups keep their heights whatever they show (#88): see `dock`.
-        crate::dock::show(app, ui, &shown, dock_body);
-    });
+    // Groups keep their heights whatever they show (#88): see `dock`.
+    dock_column(ui, t, "dock", if t.pro { 290.0 } else { 300.0 }, |ui| crate::dock::show(app, ui, &shown, dock_body));
 }
 
 /// One dock group's tab content; `dock` bounds it and scrolls it when it's taller.
@@ -1494,6 +1540,7 @@ fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             ui.add_enabled_ui(!bg, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
                     let mut f = l.fill_opacity * 100.0;
                     if widgets::value_field(ui, &mut f, 0.0..=100.0, "%", 66.0).changed() {
                         actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "fill": f / 100.0})));
@@ -1556,6 +1603,9 @@ fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 && let Some(done) = crate::layer_row_ui::end_rename(ui.ctx(), true)
             {
                 actions.push(done);
+            }
+            if ctx.data(|d| d.get_temp::<u64>(egui::Id::new("layer-drag"))).is_some() {
+                drag_autoscroll(ui);
             }
         });
     // A layer being dragged can also be dropped on the footer's Delete, New Layer and Group
@@ -1664,6 +1714,26 @@ fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         let _ = app.run(&id, p);
     }
+}
+
+/// While a layer is dragged, holding it near the top or bottom of the list scrolls the list that
+/// way, faster closer to the edge (Photoshop).
+fn drag_autoscroll(ui: &egui::Ui) {
+    const ZONE: f32 = 36.0;
+    const SPEED: f32 = 700.0;
+    let view = ui.clip_rect();
+    let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| view.x_range().contains(p.x)) else { return };
+    let zone = ZONE.min(view.height() / 4.0).max(1.0);
+    let v = if p.y < view.top() + zone && p.y > view.top() - 2.0 * ZONE {
+        (view.top() + zone - p.y) / zone
+    } else if p.y > view.bottom() - zone && p.y < view.bottom() + 6.0 {
+        -(p.y - (view.bottom() - zone)) / zone
+    } else {
+        return;
+    };
+    let dt = ui.input(|i| i.stable_dt).min(0.05);
+    ui.scroll_with_delta_animation(vec2(0.0, v.clamp(-1.0, 1.0) * SPEED * dt), egui::style::ScrollAnimation::none());
+    ui.ctx().request_repaint();
 }
 
 /// A layer row dragged onto a Layers panel footer button, as in Photoshop: onto Delete deletes it,

@@ -165,7 +165,21 @@ pub struct DockLayout {
     pub heights: BTreeMap<Group, f32>,
     /// Groups collapsed to their tab strip.
     pub collapsed: Vec<Group>,
+    /// The Photoshop workspace: Color | Swatches | Gradients | Patterns | Layers share one
+    /// full-height group, and the icon rail opens every other panel beside it.
+    pub joined: bool,
+    /// In the joined group, a Color-group tab is in front (else Layers).
+    pub color_front: bool,
+    /// The whole column is collapsed to icons (the » above the rail).
+    pub iconic: bool,
+    /// The panel opened from the rail, beside it.
+    pub flyout: Option<(Group, usize)>,
+    /// Two-column toolbar (the » above it); it also doubles when one column doesn't fit.
+    pub wide_toolbar: bool,
 }
+
+/// The workspace laid out like Photoshop's (see [`DockLayout::joined`]).
+pub const PHOTOSHOP: &str = "Photoshop";
 
 /// Gap between groups; it is also the splitter's grab area.
 pub const GAP: f32 = 6.0;
@@ -297,6 +311,12 @@ impl DockLayout {
 /// Show `g` and expand it (Window › <panel>, the icon rail): a panel asked for is always
 /// brought back, whatever state it was left in (#129).
 pub fn reveal(app: &mut PhotocraftApp, g: Group) {
+    if app.ui.dock.joined {
+        let tab = *g.tab_mut(&mut app.ui.dock_tabs);
+        app.ui.dock.flyout = None;
+        show_joined(app, g, tab, true);
+        return;
+    }
     *g.shown_mut(&mut app.ui.panels) = true;
     app.ui.dock.set_collapsed(g, false);
 }
@@ -313,6 +333,247 @@ pub fn rail_click(app: &mut PhotocraftApp, g: Group, docked: bool) {
     } else {
         let collapse = !app.ui.dock.is_collapsed(g);
         app.ui.dock.set_collapsed(g, collapse);
+    }
+}
+
+/// Whether the joined column holds this panel (when open); the others open from the rail.
+fn in_column(g: Group, tab: usize) -> bool {
+    g == Group::Color || (g == Group::Layers && tab == 0)
+}
+
+/// Whether panel `tab` of `g` is on screen in the joined workspace.
+pub fn joined_showing(app: &PhotocraftApp, g: Group, tab: usize) -> bool {
+    let d = &app.ui.dock;
+    let front = match g {
+        Group::Color => (d.color_front || !app.ui.panels.layers) && app.ui.dock_tabs.color == tab,
+        _ => !d.color_front || !app.ui.panels.color,
+    };
+    d.flyout == Some((g, tab)) || (in_column(g, tab) && !d.iconic && g.shown(&app.ui.panels) && front)
+}
+
+/// Show or hide panel `tab` of `g` in the joined workspace: Color, Swatches, Gradients, Patterns
+/// and Layers in the column, anything else (or everything, while the column is icons) beside the
+/// rail.
+pub fn show_joined(app: &mut PhotocraftApp, g: Group, tab: usize, on: bool) {
+    let column = in_column(g, tab);
+    if !on {
+        if app.ui.dock.flyout == Some((g, tab)) {
+            app.ui.dock.flyout = None;
+        } else if column {
+            *g.shown_mut(&mut app.ui.panels) = false;
+        }
+        return;
+    }
+    if column {
+        *g.shown_mut(&mut app.ui.panels) = true;
+        app.ui.dock.color_front = g == Group::Color;
+    }
+    if g != Group::Layers {
+        *g.tab_mut(&mut app.ui.dock_tabs) = tab;
+    }
+    if !column || app.ui.dock.iconic {
+        app.ui.dock.flyout = Some((g, tab));
+    }
+}
+
+/// The joined column's tabs: (group, tab, label).
+fn joined_tabs(app: &PhotocraftApp, pro: bool) -> Vec<(Group, usize, &'static str)> {
+    let mut out = Vec::new();
+    if app.ui.panels.color {
+        out.extend(Group::Color.tabs(pro).iter().enumerate().map(|(i, l)| (Group::Color, i, *l)));
+    }
+    if app.ui.panels.layers {
+        out.push((Group::Layers, 0, "Layers"));
+    }
+    out
+}
+
+/// A tab group's body: panels that scroll themselves fill it, the others scroll in it.
+fn scrolled(app: &mut PhotocraftApp, ui: &mut egui::Ui, g: Group, tab: usize, body: Body) {
+    let inner = ui.available_height().max(0.0);
+    if g.scrolls_itself(tab) {
+        ui.set_min_height(inner);
+        body(app, ui, g, tab);
+    } else {
+        egui::ScrollArea::vertical().id_salt(("dock-scroll", g.key(), tab)).max_height(inner).auto_shrink([false, false]).show(ui, |ui| body(app, ui, g, tab));
+    }
+}
+
+/// Draws one panel's content.
+pub type Body = fn(&mut PhotocraftApp, &mut egui::Ui, Group, usize);
+
+/// Right-clicking anywhere on a tab strip opens its panel menu (Photoshop).
+fn strip_menu_on_right_click(ui: &egui::Ui, resp: &widgets::CardResponse) {
+    let strip = resp.strip.rect.union(resp.menu.rect);
+    if ui.rect_contains_pointer(strip) && ui.input(|i| i.pointer.secondary_clicked()) {
+        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&resp.menu));
+    }
+}
+
+/// The joined workspace's column: one group, as tall as the window.
+pub fn show_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, body: Body) {
+    let pro = Tokens::get(ui.ctx()).pro;
+    let tabs = joined_tabs(app, pro);
+    let labels: Vec<&str> = tabs.iter().map(|t| t.2).collect();
+    let front = tabs.iter().position(|(g, i, _)| joined_showing(app, *g, *i) && app.ui.dock.flyout != Some((*g, *i))).unwrap_or(0);
+    let mut sel = front;
+    let area = ui.available_rect_before_wrap();
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("dock-column").max_rect(area));
+    child.set_clip_rect(area.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing.y = if pro { 0.0 } else { 6.0 };
+    let resp = widgets::card_ex(&mut child, "column", &labels, &mut sel, false, |ui, i| {
+        if let Some((g, tab, _)) = tabs.get(i) {
+            scrolled(app, ui, *g, *tab, body);
+        }
+    });
+    if sel != front
+        && let Some((g, tab, _)) = tabs.get(sel)
+    {
+        show_joined(app, *g, *tab, true);
+    }
+    strip_menu_on_right_click(ui, &resp);
+    egui::Popup::menu(&resp.menu).show(|ui| {
+        ui.set_min_width(190.0);
+        let Some((g, tab, label)) = tabs.get(sel).copied() else { return };
+        if g == Group::Layers {
+            crate::layer_row_ui::panel_menu(app, ui);
+            ui.separator();
+        }
+        let close = if g == Group::Layers { crate::i18n::fmt(tl!("Close {name}"), &[("name", tl!(label))]) } else { tl!("Close Color Panels").to_string() };
+        if ui.button(close).clicked() {
+            show_joined(app, g, tab, false);
+            ui.close();
+        }
+        if ui.button(tl!("Close Tab Group")).clicked() {
+            app.ui.panels.color = false;
+            app.ui.panels.layers = false;
+            ui.close();
+        }
+        if ui.button(tl!("Collapse to Icons")).clicked() {
+            app.ui.dock.iconic = true;
+            ui.close();
+        }
+    });
+    let gs: Vec<(Group, Rect)> = tabs.get(sel).map(|t| (t.0, area)).into_iter().collect();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(rects_id(), gs);
+        let strips: Vec<StripRects> =
+            tabs.get(sel).map(|t| StripRects { group: t.0, tabs: resp.tabs.clone(), menu: resp.menu.rect, chevron: resp.chevron }).into_iter().collect();
+        d.insert_temp(strips_id(), strips);
+    });
+    ui.advance_cursor_after_rect(area);
+}
+
+/// The joined workspace's rail, in the order of Photoshop's icon column: (icon, panel, where it
+/// opens). `None` starts a new block.
+type RailItem = (&'static str, &'static str, RailTarget);
+#[derive(Clone, Copy)]
+enum RailTarget {
+    Panel(Group, usize),
+    /// A floating panel with its own Window menu item.
+    Command(&'static str),
+}
+const RAIL: &[&[RailItem]] = &[
+    &[("compass", "Navigator", RailTarget::Panel(Group::Navigator, 0)), ("gauge", "Histogram", RailTarget::Panel(Group::Navigator, 1))],
+    &[("brush", "Brush Settings", RailTarget::Command("window.panel.brushSettings"))],
+    &[("text-cursor", "Glyphs", RailTarget::Command("window.panel.glyphs"))],
+    &[("type", "Character", RailTarget::Panel(Group::Character, 0))],
+    &[("align-left", "Paragraph", RailTarget::Panel(Group::Character, 1))],
+    &[("blend", "Channels", RailTarget::Panel(Group::Layers, 1))],
+    &[("clock", "History", RailTarget::Panel(Group::History, 0))],
+    &[("spline", "Paths", RailTarget::Panel(Group::Layers, 2))],
+    &[("play", "Actions", RailTarget::Panel(Group::History, 1))],
+    &[("sliders-horizontal", "Properties", RailTarget::Panel(Group::Properties, 0))],
+    &[("contrast", "Adjustments", RailTarget::Panel(Group::Properties, 1))],
+];
+
+/// Draws the joined workspace's rail into `ui`; returns nothing, clicks change the layout.
+pub fn joined_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, size: f32) {
+    let t = Tokens::get(ui.ctx());
+    let iconic = app.ui.dock.iconic;
+    let (icon, tip) = if iconic { ("chevrons-left", tl!("Expand Panels")) } else { ("chevrons-right", tl!("Collapse to Icons")) };
+    if crate::icons::button(ui, icon, 16.0, false, tip).clicked() {
+        app.ui.dock.iconic = !iconic;
+        app.ui.dock.flyout = None;
+    }
+    let block = |ui: &mut egui::Ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(size, 1.0), Sense::hover());
+        ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, t.separator));
+    };
+    for items in RAIL {
+        block(ui);
+        for (icon, name, target) in *items {
+            let on = match target {
+                RailTarget::Panel(g, tab) => app.ui.dock.flyout == Some((*g, *tab)),
+                RailTarget::Command(id) => crate::menus::checked(app, id) == Some(true),
+            };
+            if crate::icons::rail_button(ui, icon, size, on, name).clicked() {
+                match target {
+                    RailTarget::Panel(g, tab) => show_joined(app, *g, *tab, !on),
+                    RailTarget::Command(id) => {
+                        let ctx = ui.ctx().clone();
+                        if let Err(e) = crate::menus::invoke(app, &ctx, id, json!({})) {
+                            app.ui.status = e;
+                            app.ui.status_error = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Color and Layers get an icon while they aren't in the column, so closing them loses nothing.
+    let away: Vec<_> =
+        [("palette", "Color", Group::Color), ("layers", "Layers", Group::Layers)].into_iter().filter(|(_, _, g)| iconic || !g.shown(&app.ui.panels)).collect();
+    if !away.is_empty() {
+        block(ui);
+    }
+    for (icon, name, g) in away {
+        let tab = if g == Group::Color { app.ui.dock_tabs.color } else { 0 };
+        let on = app.ui.dock.flyout == Some((g, tab));
+        if crate::icons::rail_button(ui, icon, size, on, name).clicked() {
+            show_joined(app, g, tab, !on);
+        }
+    }
+}
+
+/// The panel opened from the rail, against its left edge (`rail`), over the canvas.
+pub fn flyout(app: &mut PhotocraftApp, ctx: &egui::Context, rail: Rect, body: Body) {
+    let Some((g, tab)) = app.ui.dock.flyout else { return };
+    let t = Tokens::get(ctx);
+    let Some(label) = g.tabs(t.pro).get(tab).copied() else {
+        app.ui.dock.flyout = None;
+        return;
+    };
+    let width = 300.0_f32.min((rail.left() - 60.0).max(120.0));
+    let height = if g == Group::Layers || g == Group::Properties { 520.0 } else { g.default_height() + 90.0 };
+    let size = vec2(width, height.min((rail.height() - 16.0).max(80.0)));
+    let id = egui::Id::new("dock-flyout");
+    let mut close = false;
+    egui::Area::new(id).order(egui::Order::Middle).fixed_pos(pos2(rail.left() - width - 1.0, rail.top())).show(ctx, |ui| {
+        let (rect, _) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        ui.painter().rect_filled(rect, 3.0, t.card);
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("flyout", g.key(), tab)).max_rect(rect));
+        child.set_clip_rect(rect);
+        child.spacing_mut().item_spacing.y = if t.pro { 0.0 } else { 6.0 };
+        let mut sel = 0;
+        let resp = widgets::card_ex(&mut child, "flyout", &[label], &mut sel, false, |ui, _| {
+            scrolled(app, ui, g, tab, body);
+        });
+        ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
+        strip_menu_on_right_click(ui, &resp);
+        egui::Popup::menu(&resp.menu).show(|ui| {
+            if ui.button(crate::i18n::fmt(tl!("Close {name}"), &[("name", tl!(label))])).clicked() {
+                close = true;
+                ui.close();
+            }
+        });
+        // The body may have switched panels itself (Adjustments jumps to Properties).
+        if g == Group::Properties && tab == 1 && app.ui.dock_tabs.properties == 0 {
+            app.ui.dock.flyout = Some((g, 0));
+        }
+    });
+    if close {
+        app.ui.dock.flyout = None;
     }
 }
 
@@ -355,7 +616,7 @@ fn strips_id() -> egui::Id {
 
 /// Draw the `shown` groups (any order; the layout decides) filling `ui`. `body` draws one
 /// group's tab content.
-pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, shown: &[Group], mut body: impl FnMut(&mut PhotocraftApp, &mut egui::Ui, Group, usize)) {
+pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, shown: &[Group], body: Body) {
     let t = Tokens::get(ui.ctx());
     let strip = if t.pro { 28.0 } else { 40.0 };
     let order: Vec<Group> = app.ui.dock.order().into_iter().filter(|g| shown.contains(g)).collect();
@@ -375,17 +636,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, shown: &[Group], mut bod
         let mut sel = before;
         let tabs = g.tabs(t.pro);
         let resp = widgets::card_ex(&mut child, g.key(), tabs, &mut sel, collapsed, |ui, tab| {
-            let inner = ui.available_height().max(0.0);
-            if g.scrolls_itself(tab) {
-                ui.set_min_height(inner);
-                body(app, ui, g, tab);
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt(("dock-scroll", g.key(), tab))
-                    .max_height(inner)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| body(app, ui, g, tab));
-            }
+            scrolled(app, ui, g, tab, body);
         });
         strips.push(StripRects { group: g, tabs: resp.tabs.clone(), menu: resp.menu.rect, chevron: resp.chevron });
         // The body may switch tabs itself (Adjustments jumps back to Properties).
@@ -407,6 +658,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, shown: &[Group], mut bod
         if dragging == Some(g) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
+        strip_menu_on_right_click(ui, &resp);
         egui::Popup::menu(&resp.menu).show(|ui| {
             ui.set_min_width(170.0);
             if tabs.get(sel) == Some(&"Layers") {
@@ -548,7 +800,14 @@ pub fn restore(app: &mut PhotocraftApp) {
         return;
     }
     let saved = app.session.prefs().panel_layout.clone();
+    // A layout remembered before the Photoshop workspace existed: start on it, once.
+    if saved.get("dock").is_some_and(|d| d.get("joined").is_none()) {
+        app.ui.workspace = PHOTOSHOP.into();
+        crate::menus::apply_workspace(app);
+        return;
+    }
     apply(app, &saved);
+    app.ui.dock.flyout = None;
     if let Some(ws) = saved.get("workspace").and_then(Value::as_str) {
         app.ui.workspace = ws.to_string();
     }
@@ -571,3 +830,7 @@ pub fn apply(app: &mut PhotocraftApp, v: &Value) {
 #[cfg(test)]
 #[path = "dock_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dock_joined_tests.rs"]
+mod joined_tests;

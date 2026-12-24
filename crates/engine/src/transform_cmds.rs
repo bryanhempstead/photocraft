@@ -389,6 +389,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(());
         }
         let id = id.ok_or_else(|| EngineError::Other("no active layer".into()))?;
+        let before = doc.clone();
         let is_group = doc.layer(id).is_some_and(Layer::is_group);
         let group = group_locks(doc, id);
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
@@ -401,6 +402,8 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         // The selection outline moves with the pixels.
         if let Some(sel) = &doc.selection {
             doc.selection = Some(warp_gray(sel, &h, Interp::Bilinear)).filter(|s| !s.content_bounds().is_empty());
+        } else {
+            crate::nest::auto_nest(&before, doc, &[id]);
         }
         Ok(())
     })?;

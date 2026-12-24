@@ -91,6 +91,14 @@ fn proof_preset(id: &str) -> Option<&'static str> {
     })
 }
 
+/// The part of the active document on screen, as a `view` param: with artboards, pasted and placed
+/// things land on the board the user is looking at.
+pub(crate) fn visible_rect(app: &PhotocraftApp) -> Option<Value> {
+    let v = app.ui.views.get(app.session.active_index()?)?;
+    let (hw, hh) = (app.last_canvas_rect.width() / 2.0 / v.zoom, app.last_canvas_rect.height() / 2.0 / v.zoom);
+    Some(json!([v.center[0] - hw, v.center[1] - hh, v.center[0] + hw, v.center[1] + hh]))
+}
+
 /// Window › Workspace presets by id.
 fn workspace_name(id: &str) -> Option<&'static str> {
     Some(match id.strip_prefix("window.workspace.")? {
@@ -375,10 +383,13 @@ pub(crate) fn invoke_unguarded(app: &mut PhotocraftApp, ctx: &egui::Context, id:
                         photocraft_geom::Rect::new((v.center[0] - hw) as i32, (v.center[1] - hh) as i32, (v.center[0] + hw) as i32, (v.center[1] + hh) as i32);
                     !clip.bounds.intersect(&r).is_empty()
                 });
-            let p = match app.session.active_index() {
+            let mut p = match app.session.active_index() {
                 Some(i) if !visible => json!({"center": app.ui.views[i].center}),
                 _ => json!({}),
             };
+            if let Some(v) = visible_rect(app) {
+                p["view"] = v;
+            }
             app.run("edit.paste", p)
         }
         "view.rulers" | "view.show.grid" | "view.show.guides" | "view.snap" | "view.lockGuides" => {
@@ -437,6 +448,13 @@ pub(crate) fn invoke_unguarded(app: &mut PhotocraftApp, ctx: &egui::Context, id:
             Ok(json!({"dialog": crate::adjust_dialog::open(app, a).ok_or("no document")?}))
         }
         t if t.starts_with("window.toggle.") => {
+            if app.ui.dock.joined
+                && let Some(g) = crate::dock::Group::from_key(&t["window.toggle.".len()..])
+            {
+                let on = !crate::dock::joined_showing(app, g, 0);
+                crate::dock::show_joined(app, g, 0, on);
+                return Ok(Value::Null);
+            }
             // A shown but collapsed dock group is expanded rather than hidden (#129).
             if let Some(g) = crate::dock::Group::from_key(&t["window.toggle.".len()..]).filter(|g| g.shown(&app.ui.panels) && app.ui.dock.is_collapsed(*g)) {
                 crate::dock::reveal(app, g);
@@ -548,7 +566,7 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> bool {
 const MODE_CHECKS: [&str; 11] = ["rgb", "grayscale", "cmyk", "lab", "multichannel", "indexedColor", "bitmap", "duotone", "bits8", "bits16", "bits32"];
 
 /// Is a UI-level panel toggle currently on (for checkmarks)?
-fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
+pub(crate) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
     use photocraft_doc::{ColorMode, SampleType};
     if let Some(name) = id.strip_prefix("window.theme.").filter(|n| *n != "toggle") {
         return Some(crate::theme::ThemeKind::from_name(name) == Some(app.ui.theme));
@@ -1148,10 +1166,11 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     // Presets use the default group order, heights and tabs (Reset brings everything back).
     app.ui.dock = Default::default();
     app.ui.dock_tabs = Default::default();
+    app.ui.dock.joined = app.ui.workspace == crate::dock::PHOTOSHOP;
     let p = &mut app.ui.panels;
     let (nav, color, layers, history, props) = match app.ui.workspace.as_str() {
         "Photography" => (true, false, true, true, true),
-        "Painting" => (false, true, true, false, false),
+        "Painting" | crate::dock::PHOTOSHOP => (false, true, true, false, false),
         "Graphic and Web" => (false, true, true, false, true),
         _ => (false, true, true, false, true),
     };

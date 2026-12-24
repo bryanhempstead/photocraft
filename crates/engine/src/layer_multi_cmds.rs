@@ -258,6 +258,7 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let moves: Vec<_> = ids.iter().map(|&id| (id, dx, dy)).collect();
         move_layers(doc, &moves)?;
+        crate::nest::auto_nest(&before, doc, &ids);
         Ok(ids)
     })?;
     note_damage(s, &before, &ids);
@@ -284,6 +285,8 @@ pub fn moved(doc: &Document, ids: &[LayerId], dx: i32, dy: i32) -> Result<Docume
         }
         shift_shown(doc, l, dx, dy);
     }
+    // Shown in the artboard it would land in, not cut off at the edge of the one it leaves.
+    crate::nest::auto_nest(doc, &mut out, ids);
     Ok(out)
 }
 
@@ -643,7 +646,16 @@ pub fn group_layers(s: &mut Session, p: &Value) -> Result<Value> {
         let ids = top_level(doc, &ids);
         let top = *ids.last().ok_or(EngineError::NoLayer(LayerId(0)))?;
         let name = name.unwrap_or_else(|| doc.next_layer_name("Group"));
-        let gid = doc.insert_above(Some(top), Layer::group(name, vec![]));
+        let group = Layer::group(name, vec![]);
+        // Beside the top-most layer, also when that is an artboard (which `insert_above` fills).
+        let gid = match doc.layers.iter().position(|l| l.id == top) {
+            Some(i) => {
+                let gid = group.id;
+                doc.layers.insert(i + 1, group);
+                gid
+            }
+            None => doc.insert_above(Some(top), group),
+        };
         let mut children = Vec::with_capacity(ids.len());
         for id in &ids {
             children.push(doc.remove(*id).ok_or(EngineError::NoLayer(*id))?);

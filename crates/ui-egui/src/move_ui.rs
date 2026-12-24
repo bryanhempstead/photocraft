@@ -171,6 +171,11 @@ pub(crate) fn showing(app: &PhotocraftApp) -> bool {
     app.move_preview.as_ref().is_some_and(|p| p.shown.is_some())
 }
 
+/// The document as the current Move drag shows it.
+pub(crate) fn shown_doc(app: &PhotocraftApp, doc: DocId) -> Option<Arc<Document>> {
+    app.move_preview.as_ref().filter(|p| p.doc == doc)?.shown.clone()
+}
+
 /// Whether `key` is a Move drag preview key.
 pub(crate) fn is_preview_key(key: u64) -> bool {
     key > BASE && key < BASE << 1

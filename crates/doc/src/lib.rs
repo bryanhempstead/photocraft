@@ -861,6 +861,13 @@ impl Document {
     /// Insert `layer` directly above the layer `above` (or at the top of the root if None).
     pub fn insert_above(&mut self, above: Option<LayerId>, layer: Layer) -> LayerId {
         let id = layer.id;
+        // Above an artboard means inside it, on top (Photoshop); boards themselves stay top-level.
+        if layer.artboard().is_none()
+            && let Some(board) = above.and_then(|a| self.layer_mut(a)).filter(|l| l.artboard().is_some()).and_then(Layer::children_mut)
+        {
+            board.push(layer);
+            return id;
+        }
         match above.and_then(|a| self.path_of(a)).and_then(|path| self.siblings_mut(&path)) {
             Some((sib, idx)) => sib.insert(idx + 1, layer),
             None => self.layers.push(layer),

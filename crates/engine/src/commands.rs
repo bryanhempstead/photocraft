@@ -720,6 +720,7 @@ fn build() -> Vec<CommandSpec> {
             if id == target {
                 return Ok(Value::Null);
             }
+            let before = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
             s.edit("Reorder Layers", |doc, active| {
                 // Refuse to move a group into itself or its descendants.
                 if doc.layer(id).is_some_and(|l| contains_layer(l, target)) {
@@ -747,6 +748,7 @@ fn build() -> Vec<CommandSpec> {
                 }
                 // Moving a group into (or beside) a deeply nested layer can pass the nesting cap.
                 crate::layer_multi_cmds::check_group_depth(doc, "Reorder Layer")?;
+                crate::nest::follow_board(&before, doc, id)?;
                 *active = Some(id);
                 Ok(())
             })?;

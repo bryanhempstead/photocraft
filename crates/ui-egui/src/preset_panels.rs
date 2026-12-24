@@ -82,6 +82,12 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         return None;
     }
     let want = params.get("show").and_then(Value::as_bool);
+    if let Some(tab) = color_tab(id).filter(|_| app.ui.dock.joined) {
+        let g = crate::dock::Group::Color;
+        let show = want.unwrap_or(!crate::dock::joined_showing(app, g, tab));
+        crate::dock::show_joined(app, g, tab, show);
+        return Some(Ok(json!({"visible": show})));
+    }
     if let Some(tab) = color_tab(id) {
         // A collapsed Color group counts as not showing: the item expands it (#129).
         let showing = app.ui.panels.color && app.ui.dock_tabs.color == tab && !app.ui.dock.is_collapsed(crate::dock::Group::Color);
@@ -100,6 +106,9 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
 
 pub fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
     if let Some(tab) = color_tab(id) {
+        if app.ui.dock.joined {
+            return Some(crate::dock::joined_showing(app, crate::dock::Group::Color, tab));
+        }
         return Some(app.ui.panels.color && app.ui.dock_tabs.color == tab);
     }
     let mut p = app.ui.presets_ui.clone();

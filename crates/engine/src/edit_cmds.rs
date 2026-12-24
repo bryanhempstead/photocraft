@@ -16,6 +16,8 @@ use crate::{EngineError, Result, Session};
 pub struct Clip {
     pub surface: Surface,
     pub bounds: Rect,
+    /// The layers themselves and their document, when whole layers were copied.
+    pub layers: Option<(photocraft_doc::DocId, Vec<Layer>)>,
 }
 
 fn has_doc(s: &Session) -> std::result::Result<(), String> {
@@ -66,7 +68,7 @@ fn lift(src: &Surface, sel: Option<&Surface>, canvas: Rect) -> Clip {
     };
     let mut out = Surface::new(with_alpha);
     if area.is_empty() {
-        return Clip { surface: out, bounds: Rect::EMPTY };
+        return Clip { surface: out, bounds: Rect::EMPTY, layers: None };
     }
     // Only the selected area is read: converting the whole layer (a 24 MP Background gaining
     // alpha) cost about a second per Layer via Copy (#668).
@@ -93,7 +95,7 @@ fn lift(src: &Surface, sel: Option<&Surface>, canvas: Rect) -> Clip {
     out.write_region(area, &px);
     out.prune();
     let bounds = out.content_bounds();
-    Clip { surface: out, bounds }
+    Clip { surface: out, bounds, layers: None }
 }
 
 /// Merged composite of the visible document as a surface in the document's format.
@@ -116,6 +118,16 @@ fn copy(s: &mut Session, merged: bool) -> Result<Value> {
         return Err(EngineError::Other("Could not copy: the selected area is empty".into()));
     }
     let b = clip.bounds;
+    let mut clip = clip;
+    // Nothing selected on the canvas: the layers themselves are copied too (Photoshop), so pasting
+    // in this document keeps smart objects, type, masks and styles.
+    if !merged && d.doc.selection.is_none() {
+        let ids = crate::layer_multi_cmds::top_level(&d.doc, &d.selected_layers());
+        let layers: Vec<Layer> = ids.iter().filter_map(|id| d.doc.layer(*id)).filter(|l| l.artboard().is_none()).cloned().collect();
+        if !layers.iter().any(crate::extra_cmds::is_background) {
+            clip.layers = Some((d.doc.id, layers));
+        }
+    }
     s.clipboard = Some(clip);
     Ok(json!({"bounds": [b.x0, b.y0, b.width(), b.height()]}))
 }
@@ -142,36 +154,75 @@ pub(crate) fn clear_area(doc: &mut Document, id: LayerId, area: Rect, sel: Optio
     Ok(())
 }
 
-/// Paste as a new layer. `in_place` keeps the original position; otherwise the pixels are centred
-/// on `center` (the view centre from the UI) or the canvas, unless they already overlap the canvas.
+/// Paste as a new layer. `in_place` keeps the original position (relative to the artboard, when
+/// another board is active); otherwise the pixels are centred on `center` (the view centre from
+/// the UI) or the canvas, unless they already overlap the canvas. With artboards the paste lands on
+/// the board being worked on. Whole layers copied from this document come back as layers.
 fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
     let clip = s.clipboard.clone().ok_or(EngineError::Other("the clipboard is empty".into()))?;
     let Some(d) = s.active() else {
         // Nothing open to paste into: the clipboard becomes a document of its own (#368).
         return new_from_clipboard(s);
     };
-    let canvas = d.doc.bounds();
-    let fmt = d.doc.pixel_format();
-    let (dx, dy) = if in_place || (clip.bounds.intersect(&canvas) == clip.bounds && p.get("center").is_none()) {
-        (0, 0)
-    } else {
-        let c = p.get("center").and_then(Value::as_array).filter(|a| a.len() >= 2).map(|a| (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)));
-        let (cx, cy) = c.unwrap_or(((canvas.x0 + canvas.x1) as f64 / 2.0, (canvas.y0 + canvas.y1) as f64 / 2.0));
-        let b = clip.bounds;
-        ((cx - (b.x0 + b.x1) as f64 / 2.0).round() as i32, (cy - (b.y0 + b.y1) as f64 / 2.0).round() as i32)
+    let before = d.doc.clone();
+    let layers = clip.layers.as_ref().filter(|(doc, _)| *doc == before.id).map(|(_, l)| l.clone()).unwrap_or_default();
+    let b = layers.iter().filter_map(crate::layer_multi_cmds::layer_bounds).reduce(|a, b| a.union(&b)).unwrap_or(clip.bounds);
+    let canvas = before.bounds();
+    let mid = |r: Rect| ((f64::from(r.x0) + f64::from(r.x1)) / 2.0, (f64::from(r.y0) + f64::from(r.y1)) / 2.0);
+    let onto = |(cx, cy): (f64, f64)| ((cx - mid(b).0).round() as i32, (cy - mid(b).1).round() as i32);
+    let c = p.get("center").and_then(Value::as_array).filter(|a| a.len() >= 2).map(|a| (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)));
+    let view = crate::nest::view_param(p);
+    let board = crate::nest::landing(&before, d.active_layer, view);
+    let rect_of = |id| before.layer(id).and_then(Layer::artboard).map(|a: &photocraft_doc::Artboard| a.rect);
+    let (dx, dy) = match board {
+        Some((to, _)) if in_place => crate::nest::board_for(&before, &b, None).and_then(rect_of).map_or((0, 0), |from| (to.x0 - from.x0, to.y0 - from.y0)),
+        _ if in_place => (0, 0),
+        // The view says where the user is looking: its board wins over the bare view centre.
+        Some((to, shown)) if c.is_none() || view.is_some() => {
+            let stays = c.is_none() && !b.intersect(&shown).is_empty() && to.contains(mid(b).0 as i32, mid(b).1 as i32);
+            if stays { (0, 0) } else { onto(mid(shown)) }
+        }
+        _ if c.is_none() && b.intersect(&canvas) == b => (0, 0),
+        _ => onto(c.unwrap_or(mid(canvas))),
     };
-    let moved = if dx == 0 && dy == 0 { clip.surface.clone() } else { photocraft_algo::resample::translate_surface(&clip.surface, dx, dy) };
+    let fmt = before.pixel_format();
     let target = PixelFormat::new(fmt.mode, fmt.sample, true);
-    let surf = if moved.format() == target { moved } else { moved.convert(target) };
-    let id = s.edit("Paste", |doc, active| {
-        let mut l = Layer::raster(doc.next_layer_name("Layer"), target);
-        *crate::pixels_mut(&mut l)? = surf;
-        let id = doc.insert_above(*active, l);
-        *active = Some(id);
+    let ids = s.edit("Paste", |doc, active| {
+        let new: Vec<Layer> = if layers.is_empty() {
+            let moved = if dx == 0 && dy == 0 { clip.surface.clone() } else { photocraft_algo::resample::translate_surface(&clip.surface, dx, dy) };
+            let mut l = Layer::raster(doc.next_layer_name("Layer"), target);
+            *crate::pixels_mut(&mut l)? = if moved.format() == target { moved } else { moved.convert(target) };
+            vec![l]
+        } else {
+            let copy = |src: &Layer| {
+                let mut l = src.duplicate();
+                l.name = doc.copy_name(&src.name);
+                l.locks = Default::default();
+                crate::commands::translate_layer(&before, &mut l, dx, dy);
+                crate::vector_cmds::translate_vectors(&before, &mut l, f64::from(dx), f64::from(dy));
+                l
+            };
+            let mut new: Vec<Layer> = layers.iter().map(copy).collect();
+            // Without its base a clipped layer would clip to whatever it lands on.
+            for l in new.iter_mut().take_while(|l| l.clipped) {
+                l.clipped = false;
+            }
+            new
+        };
+        let mut ids = Vec::with_capacity(new.len());
+        for l in new {
+            let id = doc.insert_above(*active, l);
+            *active = Some(id);
+            ids.push(id);
+        }
+        crate::layer_multi_cmds::check_group_depth(doc, "Paste")?;
+        crate::nest::auto_nest(&before, doc, &ids);
         doc.selection = None;
-        Ok(id)
+        Ok(ids)
     })?;
-    Ok(json!({"layer": id.0, "offset": [dx, dy]}))
+    let last = ids.last().copied();
+    crate::layer_multi_cmds::reselect(s, ids, last);
+    Ok(json!({"layer": last.map(|l| l.0), "offset": [dx, dy]}))
 }
 
 /// A new document the size of the clipboard image, holding it as its one layer, in the pixel
@@ -507,7 +558,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             &["Edit"],
             Some("Cmd+V"),
-            r##"{"center":[x,y]? (view centre; default keeps the position when it overlaps the canvas)} (with no document open: a new document from the clipboard)"##,
+            r##"{"center":[x,y]? (view centre; default keeps the position when it overlaps the canvas),"view":[x0,y0,x1,y1]? (what is on screen: picks the artboard)} (with no document open: a new document from the clipboard)"##,
             has_clip_only,
             |s, p| paste(s, p, false)
         ),
@@ -762,8 +813,8 @@ mod tests {
         st.doc.layer(st.active_layer.unwrap()).unwrap().content.clone()
     }
 
-    /// #541: a smart object copies what it shows, with or without a selection, and pastes as
-    /// pixels. Cut edits pixels, so it's refused; Layer via Copy and Duplicate Layer copy the layer.
+    /// #541: a smart object copies what it shows, with or without a selection, ; the
+    /// whole layer pastes as a smart object, a selected part as pixels. Cut edits pixels, so it's refused; Layer via Copy and Duplicate Layer copy the layer.
     #[test]
     fn copy_a_smart_object_layer() {
         let mut s = session();
@@ -771,7 +822,7 @@ mod tests {
         assert!(s.is_enabled("edit.copy"));
         assert_eq!(s.execute("edit.copy", json!({})).unwrap()["bounds"], json!([10, 10, 40, 20]), "no selection: the whole layer");
         s.execute("edit.pasteSpecial.pasteInPlace", json!({})).unwrap();
-        assert!(matches!(active_content(&s), LayerContent::Raster(_)));
+        assert!(matches!(active_content(&s), LayerContent::Smart(_)));
         assert_eq!(active_bounds(&s), Rect::new(10, 10, 50, 30));
         assert_eq!(
             s.active().unwrap().doc.layer(s.active().unwrap().active_layer.unwrap()).unwrap().surface().unwrap().pixel(20, 20),
@@ -781,6 +832,9 @@ mod tests {
         assert!(matches!(active_content(&s), LayerContent::Smart(_)));
         s.execute("select.rect", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
         assert_eq!(s.execute("edit.copy", json!({})).unwrap()["bounds"], json!([10, 10, 10, 10]), "only the selected part");
+        s.execute("edit.pasteSpecial.pasteInPlace", json!({})).unwrap();
+        assert!(matches!(active_content(&s), LayerContent::Raster(_)));
+        s.undo();
         let cut = s.execute("edit.cut", json!({})).unwrap_err().to_string();
         assert!(cut.contains("not directly editable"), "{cut}");
         assert!(matches!(active_content(&s), LayerContent::Smart(_)));

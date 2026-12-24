@@ -11,10 +11,11 @@ use crate::canvas::ViewXform;
 use crate::theme::Tokens;
 
 /// Screen rects covering the document image minus every artboard (vertical slabs between the
-/// boards' x edges, split around the boards they cross).
-pub fn pasteboard_rects(xf: &ViewXform, doc: &Document) -> Vec<Rect> {
+/// boards' x edges, split around the boards they cross) and the `open` rects.
+pub fn pasteboard_rects(xf: &ViewXform, doc: &Document, open: &[photocraft_geom::Rect]) -> Vec<Rect> {
     let canvas = doc.bounds();
-    let boards: Vec<photocraft_geom::Rect> = doc.artboards().iter().map(|b| b.2.rect.intersect(&canvas)).filter(|r| !r.is_empty()).collect();
+    let boards: Vec<photocraft_geom::Rect> =
+        doc.artboards().iter().map(|b| b.2.rect).chain(open.iter().copied()).map(|r| r.intersect(&canvas)).filter(|r| !r.is_empty()).collect();
     let mut xs: Vec<i32> = vec![canvas.x0, canvas.x1];
     for b in &boards {
         xs.extend([b.x0, b.x1]);
@@ -38,6 +39,16 @@ pub fn pasteboard_rects(xf: &ViewXform, doc: &Document) -> Vec<Rect> {
         }
     }
     out
+}
+
+/// Where the selected layers that are off every board show (as dragged, during a Move drag): the
+/// pasteboard leaves those areas open, so a layer taken off a board can be seen and picked up.
+pub fn loose_selected(app: &PhotocraftApp, idx: usize) -> Vec<photocraft_geom::Rect> {
+    let Some(st) = app.session.documents().get(idx) else { return Vec::new() };
+    let shown = crate::move_ui::shown_doc(app, st.doc.id);
+    let doc = shown.as_deref().unwrap_or(&st.doc);
+    let loose = st.selected_layers().into_iter().filter(|id| doc.artboard_of(*id).is_none());
+    loose.filter_map(|id| photocraft_engine::layer_multi_cmds::layer_bounds(doc.layer(id).filter(|l| l.visible)?)).collect()
 }
 
 /// Board outlines and names (the active board's name is highlighted, as in Photoshop).
@@ -153,7 +164,7 @@ mod tests {
         app.run("layer.new.artboard", json!({"rect": [60, 10, 40, 30]})).unwrap();
         let doc = app.session.active().unwrap().doc.clone();
         let xf = ViewXform { rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 50.0)), zoom: 1.0, center: [50.0, 25.0], flip: false };
-        let rects = pasteboard_rects(&xf, &doc);
+        let rects = pasteboard_rects(&xf, &doc, &[]);
         let area: f32 = rects.iter().map(|r| r.area()).sum();
         // 100×50 canvas − 40×50 − 40×30 boards.
         assert!((area - (5000.0 - 2000.0 - 1200.0)).abs() < 0.5, "{rects:?}");

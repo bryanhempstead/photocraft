@@ -359,6 +359,9 @@ pub fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
         return Some(o.arrange == k);
     }
     if let Some((panel, tab)) = panel_tab(app, id) {
+        if let Some(g) = crate::dock::Group::from_key(panel).filter(|_| app.ui.dock.joined) {
+            return Some(crate::dock::joined_showing(app, g, tab));
+        }
         let (p, t) = (&app.ui.panels, &app.ui.dock_tabs);
         let (vis, cur) = match panel {
             "navigator" => (p.navigator, t.navigator),
@@ -464,6 +467,11 @@ fn flag_param(p: &Value, cur: bool) -> bool {
 fn run(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
     if let Some((panel, tab)) = panel_tab(app, id) {
         let group = crate::dock::Group::from_key(panel);
+        if let Some(g) = group.filter(|_| app.ui.dock.joined) {
+            let on = !crate::dock::joined_showing(app, g, tab) || id.starts_with("type.panels.");
+            crate::dock::show_joined(app, g, tab, on);
+            return Ok(json!({"panel": panel, "tab": tab, "visible": on}));
+        }
         let collapsed = group.is_some_and(|g| app.ui.dock.is_collapsed(g));
         let (vis, cur) = panel_state(app, panel);
         // Like Photoshop: choosing a visible panel's menu item again hides it. A collapsed
