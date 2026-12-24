@@ -50,6 +50,7 @@ pub mod dialogs;
 pub mod direct_select;
 pub mod discard_ui;
 pub mod distort_ui;
+pub mod dither_ui;
 pub mod doc_props_ui;
 pub mod dock;
 pub mod enable_rules;

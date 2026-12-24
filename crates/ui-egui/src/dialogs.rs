@@ -83,8 +83,22 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             None => egui::Modal::default_area(id),
         };
         // Photoshop doesn't dim the window behind dialogs: previews must be judged at true contrast.
-        let modal = egui::Modal::new(id).area(area).backdrop_color(egui::Color32::TRANSPARENT).show(ctx, |ui| {
+        let mut modal = egui::Modal::new(id).area(area).backdrop_color(egui::Color32::TRANSPARENT);
+        let dither = d.kind == DialogKind::Command && crate::dither_ui::owns(&d.fields);
+        if dither {
+            let edge = egui::Stroke::new(1.0, egui::Color32::from_gray(80));
+            modal = modal.frame(egui::Frame::popup(&ctx.global_style()).fill(egui::Color32::BLACK).stroke(edge).inner_margin(10.0));
+        }
+        let modal = modal.show(ctx, |ui| {
             sizing = ui.is_sizing_pass();
+            // The dither panel has its own title and buttons.
+            if dither {
+                (drag, outcome) = crate::dither_ui::body(app, ui, &mut fields);
+                if outcome.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    outcome = Some(true);
+                }
+                return ui.min_rect().expand(12.0);
+            }
             ui.set_min_width(380.0);
             let wide = crate::prefs_ui::width(&d.fields);
             if let Some(w) = wide {
@@ -182,7 +196,9 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     if fields.get("__command").and_then(Value::as_str) == Some("edit.colorSettings") {
                         fields.insert("__note".into(), Value::String(crate::monitor_status::note(app)));
                     }
-                    crate::filter_dialog::body(ui, &mut fields)
+                    // OK and Cancel stay on screen, however many settings there are.
+                    let room = (ui.ctx().content_rect().height() - 170.0).max(160.0);
+                    egui::ScrollArea::vertical().max_height(room).show(ui, |ui| crate::filter_dialog::body(ui, &mut fields));
                 }
                 DialogKind::Command if fields.contains_key("__form") => crate::view_cmds::form_body(ui, &mut fields),
                 DialogKind::Command => {}
@@ -316,6 +332,7 @@ pub fn confirm(app: &mut PhotocraftApp, id: u64) -> Result<Value, String> {
         DialogKind::Command if crate::color_range_ui::owns(&d.fields) => crate::color_range_ui::confirm(app, &d.fields),
         DialogKind::Command if crate::prefs_ui::owns(&d.fields) => crate::prefs_ui::confirm(app, &d.fields),
         DialogKind::Command if crate::quick_save_ui::owns(&d.fields) => crate::quick_save_ui::confirm(app, &d.fields),
+        DialogKind::Command if crate::dither_ui::owns(&d.fields) => crate::dither_ui::confirm(app, &d.fields),
         DialogKind::Command if d.fields.contains_key("__export") => crate::export_dialog::confirm(app, &d.fields),
         DialogKind::Command => {
             app.filter_preview = None;

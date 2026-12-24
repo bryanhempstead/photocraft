@@ -200,6 +200,9 @@ pub fn open(app: &mut PhotocraftApp, command: &str) -> Option<u64> {
         let names: Vec<String> = app.session.documents().iter().map(|d| d.doc.name.clone()).collect();
         fields.insert("__docs".into(), json!(names));
     }
+    if crate::dither_ui::owns(&fields) {
+        crate::dither_ui::prepare(app, &mut fields);
+    }
     let id = app.ui.open_dialog(crate::state::DialogKind::Command, fields);
     Some(id)
 }
@@ -264,7 +267,7 @@ fn choice_label(v: &str) -> String {
 
 /// Choice lists read at run time rather than written in the command's spec: Dither's palette presets and
 /// bias palettes come from the installed DitherTone plug-in ("none" alone when it is absent).
-fn runtime_choices(command: &str, key: &str) -> Option<Vec<String>> {
+pub(crate) fn runtime_choices(command: &str, key: &str) -> Option<Vec<String>> {
     let names = match (command, key) {
         ("filter.pixelate.dither", "palettePreset") => photocraft_algo::dither_palette_presets(),
         ("filter.pixelate.dither", "biasPalette") => photocraft_algo::dither_bias_palettes(),
@@ -431,6 +434,13 @@ pub fn preview_document(doc: &Document, active: Option<photocraft_doc::LayerId>,
                 && let Some(x) = v.as_f64()
             {
                 *v = json!((x / k as f64).max(if key == "cellSize" { 1.0 } else { 0.1 }));
+            }
+            // Dither dots are whole pixels: the preview keeps their size on the picture.
+            if command == crate::dither_ui::COMMAND
+                && key == "scale"
+                && let Some(x) = v.as_f64()
+            {
+                *v = json!((x / k as f64).round().max(1.0));
             }
         }
     }
