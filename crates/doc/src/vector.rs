@@ -287,6 +287,8 @@ pub enum LiveShape {
         to: [f64; 2],
         weight: f64,
     },
+    /// A small shape repeated over an area (`photocraft_vector::pattern` draws the path).
+    Pattern(Box<crate::PatternFill>),
 }
 
 /// A shape layer: a filled and/or stroked path.

@@ -425,6 +425,7 @@ fn live_kind(l: &LiveShape) -> &'static str {
         LiveShape::Polygon { star_ratio, .. } if *star_ratio < 1.0 => "star",
         LiveShape::Polygon { .. } => "polygon",
         LiveShape::Line { .. } => "line",
+        LiveShape::Pattern(_) => "pattern",
     }
 }
 
@@ -459,6 +460,11 @@ pub fn translate_vectors(doc: &Document, l: &mut Layer, dx: f64, dy: f64) {
 /// Applies an affine transform to a shape's path, keeping the live shape when the transform
 /// is a translation plus axis-aligned scale (otherwise the shape stops being parametric).
 pub fn transform_shape(sh: &mut ShapeLayer, a: &Affine) {
+    if let Some(LiveShape::Pattern(f)) = sh.live.take_if(|l| matches!(l, LiveShape::Pattern(_))) {
+        crate::pattern_fill_cmds::transform(sh, &f, a);
+        sh.psd_raw = None;
+        return;
+    }
     sh.path = sh.path.transform(a);
     let [m0, m1, m2, m3, tx, ty] = a.m;
     let axis_aligned = m1.abs() < 1e-12 && m2.abs() < 1e-12 && m0 > 0.0 && m3 > 0.0;
@@ -474,6 +480,8 @@ pub fn transform_shape(sh: &mut ShapeLayer, a: &Affine) {
                 LiveShape::Ellipse { rect } => LiveShape::Ellipse { rect: r(rect) },
                 LiveShape::Polygon { rect, sides, star_ratio } => LiveShape::Polygon { rect: r(rect), sides, star_ratio },
                 LiveShape::Line { from, to, weight } => LiveShape::Line { from: pt(from), to: pt(to), weight },
+                // Carried along above.
+                l @ LiveShape::Pattern(_) => l,
             })
         }
         // Flips and 90° turns keep rectangles, ellipses and lines live (Image Rotation): the new
@@ -681,7 +689,7 @@ fn is_work(name: Option<&str>) -> bool {
 /// The path a command targets: `"work"`/absent → the work path (falling back to the active
 /// layer's shape path or vector mask when there is none), `"layer"` → the active layer's,
 /// otherwise a saved path by name.
-fn resolve_path(s: &Session, name: Option<&str>) -> Result<Path> {
+pub(crate) fn resolve_path(s: &Session, name: Option<&str>) -> Result<Path> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let layer_path = || -> Option<Path> {
         let l = d.doc.layer(d.active_layer?)?;

@@ -587,7 +587,9 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
             }
         });
     }
-    if let Some(live) = &sh.live
+    if matches!(sh.live, Some(photocraft_doc::LiveShape::Pattern(_))) {
+        crate::pattern_fill_ui::properties(app, ui);
+    } else if let Some(live) = &sh.live
         && crate::props_layout::section(ui, "liveShape", tl!("Shape"))
     {
         let num = |ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, unit: &str| -> bool {
@@ -607,7 +609,7 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
                     }
                 });
             }
-            photocraft_doc::vector::LiveShape::Line { .. } => {}
+            photocraft_doc::vector::LiveShape::Line { .. } | photocraft_doc::vector::LiveShape::Pattern(_) => {}
         }
         ui.horizontal(|ui| match live {
             photocraft_doc::vector::LiveShape::Rect { radii, .. } => {

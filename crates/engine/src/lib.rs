@@ -61,6 +61,7 @@ pub mod notes_cmds;
 pub mod paint_cmds;
 mod path_edit_cmds;
 pub mod pattern_cmds;
+pub mod pattern_fill_cmds;
 pub mod photo_cmds;
 pub mod photoshop_cmds;
 pub mod photoshop_color;

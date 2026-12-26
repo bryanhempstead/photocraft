@@ -100,6 +100,7 @@ pub mod palette;
 pub mod panels;
 pub mod parity;
 pub mod patch_preview;
+pub mod pattern_fill_ui;
 pub mod perspective_ui;
 pub mod plugin_ui;
 pub mod point_curve;
@@ -416,6 +417,8 @@ pub struct PhotocraftApp {
     pub(crate) distort: distort_ui::Distort,
     /// Gradient tool live-mode drags and previews (gradient_ui).
     pub(crate) gradient: gradient_ui::LiveGradient,
+    /// Shape Pattern panel and its canvas handles.
+    pub(crate) pattern_panel: pattern_fill_ui::PatternPanel,
     /// Filter › Camera Raw Filter dialog (camera_raw_ui).
     pub(crate) camera_raw: Option<camera_raw_ui::CameraRawDialog>,
     /// Filter › Adaptive Wide Angle dialog (wide_angle_ui).
@@ -539,6 +542,7 @@ impl PhotocraftApp {
             style_preview: None,
             distort: Default::default(),
             gradient: Default::default(),
+            pattern_panel: Default::default(),
             camera_raw: None,
             wide_angle: None,
             tone_hist: None,
@@ -1097,6 +1101,7 @@ impl eframe::App for PhotocraftApp {
         type_panels_ui::windows(self, &ctx);
         analysis_ui::windows(self, &ctx);
         timeline_ui::windows(self, &ctx);
+        pattern_fill_ui::window(self, &ctx);
         workspace_ui::windows(self, &ctx);
         palette::show(self, &ctx);
         dialogs::show(self, &ctx);

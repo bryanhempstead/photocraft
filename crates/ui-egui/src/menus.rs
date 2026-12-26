@@ -31,6 +31,7 @@ pub const UI_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     ("view.show.guides", "Guides", &["View", "Show"], Some("Cmd+;")),
     ("view.snap", "Snap", &["View"], Some("Cmd+Shift+;")),
     ("view.lockGuides", "Lock Guides", &["View"], Some("Cmd+Alt+;")),
+    (crate::pattern_fill_ui::OPEN, "Shape Pattern", &["Window"], None),
     ("view.extras", "Extras", &["View"], Some("Cmd+H")),
     ("view.show.targetPath", "Target Path", &["View", "Show"], Some("Cmd+Shift+H")),
     ("view.screenMode.cycle", "Cycle Screen Mode", &[], Some("F")),
@@ -152,6 +153,10 @@ pub(crate) fn invoke_unguarded(app: &mut PhotocraftApp, ctx: &egui::Context, id:
     }
     // Image > Variables (Define / Data Sets), Apply Data Set.
     if let Some(r) = crate::variables_ui::menu(app, id, &params) {
+        return r;
+    }
+    // Shape patterns: a new one, or the panel.
+    if let Some(r) = crate::pattern_fill_ui::menu(app, id, &params) {
         return r;
     }
     // Window > Timeline panel.
@@ -518,6 +523,7 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> bool {
         return e;
     }
     match id {
+        crate::pattern_fill_ui::OPEN => app.session.active().is_some(),
         "file.open" | "file.exit" | "file.clearRecent" | "help.about" | "help.systemInfo" | "edit.search" => true,
         i if i.starts_with("file.openRecent.") => true,
         i if crate::links::url_for(i).is_some() => true,

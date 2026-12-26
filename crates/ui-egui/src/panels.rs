@@ -2026,6 +2026,7 @@ fn layer_row(
                 LayerContent::Adjustment(_) | LayerContent::Fill(_) if on(thumb) => "layer.layerContentOptions",
                 LayerContent::Smart(_) if on(thumb) => "layer.smartObjects.editContents",
                 LayerContent::Text(_) if on(thumb) => "type.editText",
+                LayerContent::Shape(_) if on(thumb) && photocraft_engine::pattern_fill_cmds::of(l).is_some() => crate::pattern_fill_ui::OPEN,
                 _ => "layer.layerStyle.blendingOptions",
             };
             if crate::menus::is_enabled(app, id) {

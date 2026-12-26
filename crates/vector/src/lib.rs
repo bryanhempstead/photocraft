@@ -9,6 +9,7 @@
 //! * [`raster`]: exact area-coverage scanline rasterizer (non-zero / even-odd per component,
 //!   boolean combination of components, inversion).
 //! * [`stroke`]: polygon stroking with miter/round/bevel joins, butt/round/square caps, dashes.
+//! * [`pattern`]: pattern fills (a shape repeated over an area), sized to the area.
 //! * [`shapes`]: live shapes (rectangles with corner radii, ellipses, polygons, stars, lines).
 //! * [`trace`]: contour tracing + curve fitting (selection → path).
 //!
@@ -20,6 +21,8 @@
 
 pub mod edit;
 pub mod flatten;
+pub mod pattern;
+pub mod pattern_presets;
 pub mod raster;
 pub mod shapes;
 pub mod stroke;
