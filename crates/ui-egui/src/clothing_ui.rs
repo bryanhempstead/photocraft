@@ -52,8 +52,29 @@ enum Grab {
     Flat,
     /// The picked artwork, held this far from its middle (cm).
     Art([f32; 2]),
-    Size,
-    Turn,
+    Size(Lie),
+    Turn(Lie),
+}
+
+/// A flat stand-in for the cloth around a place: where it is on the screen, and 1 cm to the right
+/// and 1 cm up on the panel there. Kept through a pull, so the folds do not make it jump.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lie {
+    at: Pos2,
+    right: egui::Vec2,
+    up: egui::Vec2,
+}
+
+impl Lie {
+    /// How far a spot on the screen is from the place, in cm on the panel.
+    fn off(&self, p: Pos2) -> [f32; 2] {
+        let (d, r, u) = (p - self.at, self.right, self.up);
+        let det = r.x * u.y - r.y * u.x;
+        if det.abs() < 1e-9 {
+            return [0.0; 2];
+        }
+        [(d.x * u.y - d.y * u.x) / det, (r.x * d.y - r.y * d.x) / det]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -465,13 +486,22 @@ impl Studio {
         self.m.art().get(a.picture).map_or(1.0, |p| p.aspect())
     }
 
-    /// Corners of the picked artwork, then the handle to turn it, on its own panel.
-    fn frame(&self) -> Option<(usize, [[f32; 2]; 5])> {
+    /// How the cloth lies on the screen around the picked artwork's middle.
+    fn lie(&self, which: usize) -> Option<Lie> {
         let a = self.m.look.art.get(self.picked?)?;
-        let panel = self.garment.as_ref()?.1.find(&a.panel)?;
+        let g = &self.garment.as_ref()?.1;
+        let r = self.views[which];
+        let reach = a.width / 2.0 * 1f32.hypot(self.aspect(a));
+        let [at, right, up] = render::lie(g, &self.view(which), r.width() as usize, r.height() as usize, g.find(&a.panel)?, a.at, reach)?;
+        Some(Lie { at: r.min + egui::Vec2::from(at), right: right.into(), up: up.into() })
+    }
+
+    /// Corners of the picked artwork, then the handle to turn it.
+    fn frame(&self, which: usize) -> Option<[Pos2; 5]> {
+        let (a, lie) = (self.m.look.art.get(self.picked?)?, self.lie(which)?);
         let (w, h) = (a.width / 2.0, a.width / 2.0 * self.aspect(a));
-        let View::Flat { scale, .. } = self.view(1) else { return None };
-        Some((panel, [[-w, h], [w, h], [w, -h], [-w, -h], [0.0, h + 22.0 / scale.max(0.01)]].map(|p| a.turned(p))))
+        let c = [[-w, h], [w, h], [w, -h], [-w, -h], [0.0, h + 22.0 / lie.up.length().max(0.01)]];
+        Some(c.map(|p| a.turned(p)).map(|p| lie.at + lie.right * (p[0] - a.at[0]) + lie.up * (p[1] - a.at[1])))
     }
 
     /// Names, the picked artwork's frame, cuts by hand.
@@ -486,17 +516,14 @@ impl Studio {
                     p.galley(at + vec2(-text.size().x / 2.0, 3.0), text, t.text_dim);
                 }
             }
-            if let Some((panel, c)) = self.frame() {
-                let s: Vec<Pos2> = c.iter().filter_map(|c| self.screen(1, panel, *c)).collect();
-                if let [a, b, c, d, turn] = s[..] {
-                    let line = Stroke::new(1.5, t.accent);
-                    p.add(egui::Shape::closed_line(vec![a, b, c, d], line));
-                    p.line_segment([a + (b - a) / 2.0, turn], line);
-                    p.circle(turn, 5.0, t.accent, Stroke::new(1.0, Color32::WHITE));
-                    for q in [a, b, c, d] {
-                        p.rect(Rect::from_center_size(q, vec2(8.0, 8.0)), 1.0, t.accent, Stroke::new(1.0, Color32::WHITE), StrokeKind::Middle);
-                    }
-                }
+        }
+        if let (Some([a, b, c, d, turn]), Tool::Move) = (self.frame(which), self.tool) {
+            let line = Stroke::new(1.5, t.accent);
+            p.add(egui::Shape::closed_line(vec![a, b, c, d], line));
+            p.line_segment([a + (b - a) / 2.0, turn], line);
+            p.circle(turn, 5.0, t.accent, Stroke::new(1.0, Color32::WHITE));
+            for q in [a, b, c, d] {
+                p.rect(Rect::from_center_size(q, vec2(8.0, 8.0)), 1.0, t.accent, Stroke::new(1.0, Color32::WHITE), StrokeKind::Middle);
             }
         }
         if let (0, Source::Model { cutting, .. }) = (which, &self.m.garment) {
@@ -574,7 +601,8 @@ impl Studio {
                 (self.m.camera.zoom, self.m.camera.pan) = (1.0, [0.0; 2]);
             }
         }
-        if resp.dragged()
+        // The last frame counts too: a quick pull starts and ends in it.
+        if (resp.dragged() || resp.drag_stopped())
             && let (Some(grab), Some(p)) = (self.grab, at)
         {
             self.pull(grab, p, resp.drag_delta(), &g);
@@ -594,9 +622,9 @@ impl Studio {
     }
 
     fn near_handle(&self, which: usize, p: Pos2) -> Option<Grab> {
-        let (panel, c) = self.frame().filter(|_| which == 1)?;
-        let i = c.iter().position(|c| self.screen(1, panel, *c).is_some_and(|q| q.distance(p) < 10.0))?;
-        Some(if i == 4 { Grab::Turn } else { Grab::Size })
+        let i = self.frame(which).filter(|_| self.tool == Tool::Move)?.iter().position(|q| q.distance(p) < 10.0)?;
+        let lie = self.lie(which)?;
+        Some(if i == 4 { Grab::Turn(lie) } else { Grab::Size(lie) })
     }
 
     fn grabbed(&mut self, which: usize, p: Pos2, g: &Garment, art: Option<usize>) -> Grab {
@@ -646,13 +674,12 @@ impl Studio {
                     a.at = [uv[0] + off[0], uv[1] + off[1]];
                 }
             }
-            Grab::Size | Grab::Turn => {
+            Grab::Size(lie) | Grab::Turn(lie) => {
                 let Some(i) = picked else { return };
                 let aspect = self.aspect(&self.m.look.art[i]);
-                let Some(uv) = g.find(&self.m.look.art[i].panel).and_then(|h| free(self, h)) else { return };
                 let a = &mut self.m.look.art[i];
-                let d = [uv[0] - a.at[0], uv[1] - a.at[1]];
-                if grab == Grab::Size {
+                let d = lie.off(p);
+                if matches!(grab, Grab::Size(_)) {
                     a.width = (math::len2(d) * 2.0 / 1f32.hypot(aspect)).clamp(0.5, 300.0);
                 } else {
                     let deg = (-d[0]).atan2(d[1]).to_degrees();
@@ -692,13 +719,14 @@ impl Studio {
             self.tool = Tool::Join(Some(panel));
             return;
         };
+        let spot = self.corner(p, g).and_then(|k| g.verts.iter().find(|v| v.knot == k)).map_or([0.0; 3], |v| v.p);
+        let (join, apart) = model::rows(g, model::between(g, first, panel), spot);
         if let Source::Model { cutting, .. } = &mut self.m.garment {
-            for e in model::between(g, first, panel) {
-                cutting.cuts.retain(|c| *c != e);
-                if !cutting.joins.contains(&e) {
-                    cutting.joins.push(e);
-                }
+            for list in [&mut cutting.cuts, &mut cutting.joins] {
+                list.retain(|e| !join.contains(e) && !apart.contains(e));
             }
+            cutting.joins.extend(join);
+            cutting.cuts.extend(apart);
         }
         self.tool = Tool::Join(None);
     }
@@ -727,7 +755,8 @@ impl Studio {
     }
 
     fn fit(&mut self, ui: &mut Ui) {
-        // Sewn again when the slider is let go.
+        // Sewn again when the slider is let go. Only a value being pulled is kept aside: a click
+        // elsewhere (a cut, Undo) must not get the old one back.
         let held = ui.input(|i| i.pointer.any_down());
         let id = egui::Id::new("clothing-fit");
         match &mut self.m.garment {
@@ -740,7 +769,7 @@ impl Studio {
                         *v = (n / 100.0) as f32;
                     }
                 }
-                if held {
+                if held && f != *fit {
                     ui.data_mut(|d| d.insert_temp(id, f));
                 } else {
                     ui.data_mut(|d| d.remove::<photocraft_mockup::Fit>(id));
@@ -779,7 +808,7 @@ impl Studio {
                     c.cuts.clear();
                     c.joins.clear();
                 }
-                if held {
+                if held && c != *cutting {
                     ui.data_mut(|d| d.insert_temp(id, c));
                 } else {
                     ui.data_mut(|d| d.remove::<model::Cutting>(id));
@@ -1017,6 +1046,8 @@ fn take(app: &mut PhotocraftApp, ctx: &egui::Context, path: &str, bytes: Vec<u8>
         cmds::parsed(file, &bytes).map_err(|e| e.to_string()).map(|_| {
             s.m.garment = Source::Model { name: file.into(), cutting: Default::default() };
             s.m.model = Some(Arc::new(bytes));
+            // Points and panels clicked on the last one mean nothing here.
+            s.tool = Tool::Move;
             s.trouble = None;
         })
     } else if ext == "sgar" {

@@ -14,8 +14,8 @@ pub use crate::dither_tone::{Colorspace, DitherSpec, IndexDither};
 use crate::fxutil::{rgba, set_rgba};
 use crate::image::Image;
 use crate::other2::{hsl_to_rgb, rgb_to_hsl};
+use crate::photo_util::par_rows;
 use crate::skin_core;
-use rayon::prelude::*;
 
 /// Names of the palette presets of the installed DitherTone (empty when it is not installed).
 pub fn dither_palette_presets() -> Vec<String> {
@@ -233,7 +233,7 @@ pub(crate) fn skin_smooth(src: &Image, out: Rect, ctx: &Ctx, s: &SkinSpec) -> Ve
     let keep = (s.texture / 100.0).clamp(0.0, 1.0);
     let w = out.width() as usize;
     let cm = cc.min(skin_core::MAXC);
-    res.par_chunks_mut(w * n).enumerate().for_each(|(row, line)| {
+    par_rows(&mut res, w, n, |row, line| {
         let y = (out.y0 - src.rect.y0) as usize + row;
         for (col, px) in line.chunks_exact_mut(n).enumerate() {
             if ctx.alpha && px[n - 1] <= 0.0 {

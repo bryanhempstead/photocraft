@@ -82,8 +82,7 @@ fn artwork_is_dragged_sized_and_undone() {
     let b = studio(&h).m.look.art[0].clone();
     assert!(b.at[0] > a.at[0] + 1.0 && b.at[1] < a.at[1] - 2.0 && b.panel == a.panel, "{a:?} {b:?}");
     // By a corner.
-    let c = studio(&h).frame().unwrap().1[2];
-    let c = studio(&h).screen(1, panel, c).unwrap();
+    let c = studio(&h).frame(1).unwrap()[2];
     drag(&mut h, &[c, c + vec2(6.0, 4.0), c + vec2(16.0, 9.0)]);
     assert!(studio(&h).m.look.art[0].width > b.width + 2.0);
     // On the garment itself.
@@ -94,6 +93,18 @@ fn artwork_is_dragged_sized_and_undone() {
     assert_eq!(studio(&h).m.camera, Camera::default());
     press(&mut h, "Undo");
     assert_eq!(studio(&h).m.look.art[0].at, before);
+    // Its corners and its handle are on the garment too.
+    let c = studio(&h).frame(0).unwrap();
+    drag(&mut h, &[c[2], c[2] + vec2(6.0, 4.0), c[2] + vec2(16.0, 9.0)]);
+    let b = studio(&h).m.look.art[0].clone();
+    let c = studio(&h).frame(0).unwrap();
+    drag(&mut h, &[c[4], c[4] + vec2(6.0, 4.0), c[1]]);
+    let a = studio(&h).m.look.art[0].clone();
+    assert!(a.turn < -30.0 && a.width == b.width && a.at == before, "{a:?}");
+    press(&mut h, "Undo");
+    assert_eq!(studio(&h).m.look.art[0], b);
+    press(&mut h, "Undo");
+    assert!(b.width > studio(&h).m.look.art[0].width + 1.0);
     // Beside the artwork the garment turns.
     let edge = studio(&h).views[0].left_top() + vec2(30.0, 30.0);
     drag(&mut h, &[edge, edge + vec2(40.0, 0.0), edge + vec2(80.0, 0.0)]);
@@ -154,4 +165,84 @@ fn files_and_layers_go_on() {
     let bad = b"nothing".to_vec();
     take(h.state_mut(), &ctx, "/a/bad.png", bad, None);
     assert!(h.state().ui.status_error);
+}
+
+/// A bucket hat: a brim, a side that narrows a little, a lid.
+fn hat() -> Vec<u8> {
+    let mut s = String::new();
+    for (r, y) in [(1.7f32, 0.0f32), (1.0, 0.45), (0.86, 1.35)] {
+        for i in 0..36 {
+            let a = i as f32 / 18.0 * std::f32::consts::PI;
+            s += &format!("v {} {y} {}\n", r * a.cos(), -r * a.sin());
+        }
+    }
+    s += "v 0 1.42 0\n";
+    for i in 0..36 {
+        let n = (i + 1) % 36;
+        for r in [0, 36] {
+            s += &format!("f {} {} {} {}\n", r + i + 1, r + n + 1, r + n + 37, r + i + 37);
+        }
+        s += &format!("f {} {} 109\n", i + 73, n + 73);
+    }
+    s.into_bytes()
+}
+
+#[test]
+fn a_model_is_cut_by_clicks_and_its_panels_joined() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    take(h.state_mut(), &ctx, "hat.obj", hat(), None);
+    sewn(&mut h);
+    let cuts = |h: &App| match &studio(h).m.garment {
+        Source::Model { cutting, .. } => (cutting.cuts.len(), cutting.joins.len()),
+        _ => panic!("no model"),
+    };
+    let n = studio(&h).garment.as_ref().unwrap().1.panels.len();
+    assert_eq!(n, 4);
+    press(&mut h, "Cut by Hand");
+    // Down the front, from the lid to the brim.
+    let r = studio(&h).views[0];
+    let knot = |h: &App, name: &str, high: bool| {
+        let g = &studio(h).garment.as_ref().unwrap().1;
+        let p = g.find(name).unwrap();
+        let v = g
+            .verts
+            .iter()
+            .filter(|v| v.panel as usize == p && v.p[0].abs() < 1.0)
+            .max_by(|a, b| (a.p[1] * if high { 1.0 } else { -1.0 }).total_cmp(&(b.p[1] * if high { 1.0 } else { -1.0 })))
+            .unwrap();
+        studio(h).screen(0, p, v.uv).unwrap()
+    };
+    let (a, b) = (knot(&h, "Front", true), knot(&h, "Front", false));
+    assert!(r.contains(a) && r.contains(b));
+    drag(&mut h, &[a]);
+    drag(&mut h, &[b]);
+    assert!(cuts(&h).0 > 0, "{:?}", studio(&h).tool);
+    sewn(&mut h);
+    press(&mut h, "Done Cutting");
+    press(&mut h, "Undo");
+    sewn(&mut h);
+    assert_eq!(cuts(&h).0, 0);
+    // The two halves of the side become one again.
+    let wide = {
+        let g = &studio(&h).garment.as_ref().unwrap().1;
+        let f = &g.panels[g.find("Front").unwrap()];
+        f.hi[0] - f.lo[0]
+    };
+    press(&mut h, "Join Panels");
+    let spot = |h: &App, name: &str| {
+        let g = &studio(h).garment.as_ref().unwrap().1;
+        studio(h).screen(1, g.find(name).unwrap(), [0.0, 0.0]).unwrap()
+    };
+    let (a, b) = (spot(&h, "Front"), spot(&h, "Back"));
+    drag(&mut h, &[a]);
+    drag(&mut h, &[b]);
+    sewn(&mut h);
+    assert!(cuts(&h).1 > 0);
+    let g = &studio(&h).garment.as_ref().unwrap().1;
+    assert_eq!(g.panels.len(), n - 1);
+    // One long piece, not a flattened tube: the other side stays open.
+    assert!(cuts(&h).0 > 0);
+    let long = g.panels.iter().map(|p| p.hi[0] - p.lo[0]).fold(0.0, f32::max);
+    assert!(long > wide * 1.5, "{long} {wide}");
 }

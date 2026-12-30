@@ -49,7 +49,7 @@ fn artwork_shows_wraps_over_seams_and_stops_when_told() {
     let g = drape::garment(Kind::Tee, Fit::default()).unwrap();
     let pics = [red()];
     let is_red = |p: &[u8]| p[3] > 200 && p[0] > 90 && p[1] < 60 && p[2] < 60;
-    let mut look = Look { art: vec![Art { width: 60.0, at: [0.0, -40.0], ..Default::default() }], ..Default::default() };
+    let mut look = Look { art: vec![Art { width: 72.0, at: [0.0, -40.0], ..Default::default() }], ..Default::default() };
     let back = View::Around(Camera { yaw: 180.0, ..Default::default() });
     let seen = |look: &Look, v: &View| count(&render::draw(&g, look, &pics, v, 200, 200, 1), is_red);
     assert!(seen(&look, &camera()) > 4000);
@@ -145,6 +145,69 @@ fn a_round_model_gets_a_front_and_a_back() {
     assert_eq!(g.panels.len(), 2);
     assert!(g.find("Front").is_some() && g.find("Back").is_some());
     assert!(!m.way(0, 40).is_empty());
+}
+
+#[test]
+fn a_tapered_tube_is_opened_and_a_brim_stays_whole() {
+    let mut s = String::new();
+    for (r, y) in [(1.7f32, 0.0f32), (1.0, 0.3), (0.85, 1.3)] {
+        for i in 0..36 {
+            let a = i as f32 / 18.0 * std::f32::consts::PI;
+            s += &format!("v {} {y} {}\n", r * a.cos(), -r * a.sin());
+        }
+    }
+    for ring in 0..2 {
+        for i in 0..36 {
+            let (a, b) = (ring * 36 + i + 1, ring * 36 + (i + 1) % 36 + 1);
+            s += &format!("f {a} {b} {} {}\n", b + 36, a + 36);
+        }
+    }
+    let m = model::read("hat.obj", s.as_bytes()).unwrap();
+    let mut cut = Cutting { height: 30.0, ..Default::default() };
+    let g = m.garment("Hat", &cut).unwrap();
+    let mut names: Vec<_> = g.panels.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Back", "Front", "Top"]);
+    // The front is as wide as half the way round.
+    let f = &g.panels[g.find("Front").unwrap()];
+    let half = 0.925 * std::f32::consts::PI * 30.0 / 1.3;
+    assert!((f.hi[0] - f.lo[0] - half).abs() < half * 0.12, "{} {half}", f.hi[0] - f.lo[0]);
+    // Cut open by hand it is one long piece.
+    let knot = |y: f32| g.verts.iter().filter(|v| (v.p[1] - y).abs() < 0.1).min_by(|a, b| a.p[2].total_cmp(&b.p[2])).unwrap().knot;
+    cut.cuts = m.way(knot(15.0), knot(15.0 - 30.0 / 1.3));
+    let g = m.garment("Hat", &cut).unwrap();
+    assert_eq!(g.panels.len(), 2);
+    let wide = g.panels.iter().find(|p| p.name != "Top").map(|p| (p.hi[0] - p.lo[0]).max(p.hi[1] - p.lo[1])).unwrap();
+    assert!(wide > half * 1.5, "{wide} {half}");
+}
+
+#[test]
+fn artwork_reaches_a_sleeve_once() {
+    let g = drape::garment(Kind::Tee, Fit::default()).unwrap();
+    let front = g.find("Front").unwrap();
+    let f = &g.panels[front];
+    // By the armpit, where the front, the back and the sleeve meet.
+    let a = Art { at: [f.hi[0] - 6.0, (f.lo[1] + f.hi[1]) / 2.0 + 10.0], width: 30.0, ..Default::default() };
+    let ways = g.slides(front, |uv| a.covers(1.0, uv));
+    let sleeve = ways.iter().filter(|w| g.panels[w.0].name.contains("Sleeve")).count();
+    assert_eq!(sleeve, 1);
+    // Text on the front half of a sleeve goes on over the front, not on the back as well.
+    let home = g.find("Left Sleeve").unwrap();
+    let to_front = g.seams.iter().find(|s| s.from == home && s.to == front).unwrap();
+    let a = Art { at: to_front.along[to_front.along.len() / 2].0, width: 14.0, ..Default::default() };
+    let names: Vec<&str> = g.slides(home, |uv| a.covers(0.2, uv)).iter().map(|w| g.panels[w.0].name.as_str()).collect();
+    assert_eq!(names, ["Left Sleeve", "Front"]);
+}
+
+#[test]
+fn a_panel_lies_in_the_picture_where_it_is_drawn() {
+    let g = drape::garment(Kind::Tee, Fit::default()).unwrap();
+    let (panel, uv) = render::pick(&g, &camera(), 400, 400, [200.0, 200.0]).unwrap();
+    let [at, right, up] = render::lie(&g, &camera(), 400, 400, panel, uv, 8.0).unwrap();
+    assert!(dist2(at, [200.0, 200.0]) < 6.0, "{at:?}");
+    assert!(right[0] > 1.0 && up[1] < -1.0, "{right:?} {up:?}");
+    let back = View::Around(Camera { yaw: 180.0, ..Default::default() });
+    assert!(render::lie(&g, &back, 400, 400, panel, uv, 8.0).is_none());
 }
 
 #[test]

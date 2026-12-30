@@ -292,20 +292,37 @@ impl Garment {
         self.panels.iter().position(|p| p.name.eq_ignore_ascii_case(panel))
     }
 
-    /// Where artwork whose middle is at `at` and that reaches `reach` (half its diagonal) shows: its
-    /// own panel, and every panel it gets to over seams, up to two seams away.
-    pub fn slides(&self, panel: usize, at: V2, reach: f32) -> Vec<(usize, Slide)> {
+    /// Where artwork shows that covers the places on `panel` for which `on` holds: its own panel, and
+    /// every panel it gets to over seams, up to two seams away. The shortest way wins: a sleeve
+    /// reached from the front does not get the artwork again by way of the back.
+    pub fn slides(&self, panel: usize, on: impl Fn(V2) -> bool) -> Vec<(usize, Slide)> {
         let mut out = vec![(panel, Slide::STAY)];
         let mut step = 0..1;
-        for _ in 0..2 {
+        for round in 0..2 {
+            let reached = step.end;
             for i in step.clone() {
                 let (p, here) = out[i];
                 for s in self.seams.iter().filter(|s| s.from == p) {
+                    // Only a seam the artwork really crosses, looked at between its stitches too.
+                    let crossed: Vec<V2> = s
+                        .along
+                        .windows(2)
+                        .flat_map(|w| [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| [0, 1].map(|k| w[0].0[k] + (w[1].0[k] - w[0].0[k]) * t)))
+                        .filter(|a| on(here.apply(*a)))
+                        .collect();
+                    if crossed.is_empty() {
+                        continue;
+                    }
+                    let n = crossed.len() as f32;
+                    let mid = [0, 1].map(|k| crossed.iter().map(|q| q[k]).sum::<f32>() / n);
+                    let far = crossed.iter().map(|q| dist2(*q, mid)).fold(0.0, f32::max) + 3.0;
                     // Laid together where the artwork crosses: a curved seam opens up further away.
-                    let near: Vec<(V2, V2)> = s.along.iter().filter(|(a, _)| dist2(here.apply(*a), at) < reach).map(|(a, b)| (*b, *a)).collect();
+                    let near: Vec<(V2, V2)> = s.along.iter().filter(|(a, _)| dist2(*a, mid) < far).map(|(a, b)| (*b, *a)).collect();
+                    let near = if near.len() < 2 { s.along.iter().map(|(a, b)| (*b, *a)).collect() } else { near };
                     let Some(slide) = Slide::fit(&near).map(|s| s.then(&here)) else { continue };
                     let known = |(q, t): &(usize, Slide)| *q == s.to && dist2(t.apply(self.panels[s.to].lo), slide.apply(self.panels[s.to].lo)) < 3.0;
-                    if out.len() < 24 && !out.iter().any(known) {
+                    let detour = round > 0 && out[..reached].iter().any(|(q, _)| *q == s.to);
+                    if out.len() < 24 && !detour && !out.iter().any(known) {
                         out.push((s.to, slide));
                     }
                 }

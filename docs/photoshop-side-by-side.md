@@ -11,7 +11,7 @@ the same. What is left:
 - a rotated or skewed edge can end one pixel earlier or later (three cases)
 - a board moved onto free layers: Photoshop's canvas grows further down than ours
 - cut a whole layer, then paste: Photoshop refills the emptied layer, PhotoCraft adds a new one
-- Grow and Similar on noise: Photoshop picks more pixels than we do, on everything else the same
+- Grow and Similar with a tolerance of 0 and many colors selected: Photoshop picks fewer pixels than we do; every other tolerance is the same
 
 How sure each line is:
 
@@ -60,7 +60,7 @@ Every shape drawn in both apps on a 200 px canvas, filled, exported and compared
 | Expand | corners cut at 45° | round corners | fixed | measured, exact from 1 to 25 |
 | Magic Wand: which colors count | each channel within the tolerance, and also the halved differences between channels | each channel only, so it took too much | fixed (rule below) | measured, exact on 100,000 pixels |
 | Magic Wand: soft edge | only pixels just outside, by how close their color is | blurs both sides by shape | fixed | measured, close but not exact |
-| Similar, Grow | same color rule, from the rounded average color of the selection | each channel only | fixed | measured |
+| Similar, Grow | from the lowest to the highest value selected (channels and their differences), the tolerance beyond both | each channel only | fixed, no pixel off on 10 of 11 tests | measured |
 | Ellipse edge | a slightly softer edge | up to 42 of 255 off on edge pixels only | left: not visible | measured |
 
 Magic Wand rule: with `o(c) = [(r-g)>>1, (g-b)>>1, (b-r)>>1]` taken on the actual colors (not on the difference), a pixel

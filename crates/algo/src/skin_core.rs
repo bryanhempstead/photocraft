@@ -10,7 +10,7 @@
 //! are approximations (see `strength_at` and `tolerance_at`).
 
 use crate::image::Image;
-use rayon::prelude::*;
+use crate::photo_util::par_rows;
 
 /// Most channels the core smooths (any more are copied through).
 pub(crate) const MAXC: usize = 5;
@@ -48,7 +48,7 @@ impl Level {
     fn halve(&self) -> Level {
         let (w, h) = (self.w.div_ceil(2), self.h.div_ceil(2));
         let mut data = vec![0.0f32; w * h * self.n];
-        data.par_chunks_mut(w * self.n).enumerate().for_each(|(y, row)| {
+        par_rows(&mut data, w, self.n, |y, row| {
             for x in 0..w {
                 let (sx, sy) = (2 * x as i64, 2 * y as i64);
                 let (a, b, c, d) = (self.at(sx, sy), self.at(sx + 1, sy), self.at(sx, sy + 1), self.at(sx + 1, sy + 1));
@@ -96,7 +96,10 @@ impl Core {
         let n = cc.clamp(1, MAXC);
         let (w, h) = (src.rect.width() as usize, src.rect.height() as usize);
         let mut data = vec![0.0f32; w * h * n];
-        data.par_chunks_mut(n).zip(src.data.par_chunks(src.ch)).for_each(|(d, s)| d.copy_from_slice(&s[..n]));
+        par_rows(&mut data, w, n, |y, row| {
+            let from = &src.data[y * w * src.ch..];
+            row.chunks_exact_mut(n).zip(from.chunks_exact(src.ch)).for_each(|(d, s)| d.copy_from_slice(&s[..n]));
+        });
         let mut levels = vec![Level { w, h, n, data }];
         while let Some(last) = levels.last() {
             if last.w.min(last.h) < 8 || levels.len() >= 12 {
@@ -194,7 +197,7 @@ fn build_level(g: &Level, gc: &Level, coarse: &Level, s: f32, tol: f32) -> Level
     let mut first = Level { w: g.w, h: g.h, n, data: vec![0.0f32; if smoothing { g.w * g.h * n } else { 0 }] };
     if smoothing {
         let mut detail = Level { w: g.w, h: g.h, n, data: vec![0.0f32; g.w * g.h * n] };
-        detail.data.par_chunks_mut(g.w * n).enumerate().for_each(|(y, row)| {
+        par_rows(&mut detail.data, g.w, n, |y, row| {
             let mut up = [0.0f32; MAXC];
             for x in 0..g.w {
                 gc.bilerp((x as f32 + 0.5) / 2.0 - 0.5, (y as f32 + 0.5) / 2.0 - 0.5, &mut up);
@@ -204,7 +207,7 @@ fn build_level(g: &Level, gc: &Level, coarse: &Level, s: f32, tol: f32) -> Level
                 }
             }
         });
-        first.data.par_chunks_mut(g.w * n).enumerate().for_each(|(y, row)| {
+        par_rows(&mut first.data, g.w, n, |y, row| {
             let mut sm = [0.0f32; MAXC];
             for x in 0..g.w {
                 filter_px(g, &detail, x as i64, y as i64, tol, s1, &mut sm);
@@ -213,7 +216,7 @@ fn build_level(g: &Level, gc: &Level, coarse: &Level, s: f32, tol: f32) -> Level
         });
     }
     let boost = if s < 0.0 { 1.0 - 0.5 * s.max(-1.0) } else { 1.0 };
-    out.data.par_chunks_mut(g.w * n).enumerate().for_each(|(y, row)| {
+    par_rows(&mut out.data, g.w, n, |y, row| {
         let (mut up_c, mut up_r, mut sm) = ([0.0f32; MAXC], [0.0f32; MAXC], [0.0f32; MAXC]);
         for x in 0..g.w {
             let (fx, fy) = ((x as f32 + 0.5) / 2.0 - 0.5, (y as f32 + 0.5) / 2.0 - 0.5);

@@ -275,17 +275,39 @@ impl Model {
                 let s = mean.entry(*l).or_default();
                 *s = add(*s, *n);
             }
+            // A panel that closes in a ring only lies flat when it is a wide one, like a hat's brim:
+            // corners less edges plus faces is 1 for a plain piece, 0 for a ring. One opened by hand
+            // is left as it was cut.
+            let mut c = Union::new(faces * 3);
+            let mut rings: HashMap<u32, i64> = HashMap::new();
+            for (_, a, b) in kept.iter().filter(|(_, a, b)| label[a.0 as usize] == label[b.0 as usize]) {
+                meet(&mut c, &m.tris, a, b);
+                *rings.entry(label[a.0 as usize]).or_default() += 1;
+            }
+            for (i, l) in label.iter().enumerate() {
+                let own = (0..3).filter(|k| c.top(i * 3 + k) == i * 3 + k).count() as i64;
+                *rings.entry(*l).or_default() += own - 2;
+            }
+            let by_hand: HashSet<u32> = cuts
+                .iter()
+                .filter_map(|e| match edges.get(e)?.as_slice() {
+                    [a, b] if label[a.0 as usize] == label[b.0 as usize] => Some(label[a.0 as usize]),
+                    _ => None,
+                })
+                .filter(|l| rings[l] == 1)
+                .collect();
             let mut away: HashMap<u32, (f32, f32)> = HashMap::new();
             for (i, l) in label.iter().enumerate() {
                 let s = away.entry(*l).or_default();
                 s.1 += area[i];
-                if dot(unit(normal[i]), unit(mean[l])) < 0.1 || len(mean[l]) < 1e-9 {
+                let least = if rings[l] < 1 { 0.6 } else { 0.1 };
+                if dot(unit(normal[i]), unit(mean[l])) < least || len(mean[l]) < 1e-9 {
                     s.0 += area[i];
                 }
             }
             for i in 0..faces {
                 let s = away[&label[i]];
-                if s.0 > s.1 * 0.04 && normal[i][2] < 0.0 {
+                if s.0 > s.1 * 0.04 && normal[i][2] < 0.0 && !by_hand.contains(&label[i]) {
                     label[i] += 1;
                 }
             }
@@ -342,11 +364,7 @@ impl Model {
         // Corners of triangles are one corner where their panel goes on.
         let mut c = Union::new(faces * 3);
         for (_, a, b) in kept.iter().filter(|(_, a, b)| by[a.0 as usize] == by[b.0 as usize] && (!own || whole(a, b))) {
-            let at = |x: &(u32, u8), far: usize| x.0 as usize * 3 + (x.1 as usize + far) % 3;
-            // The neighbor runs along the edge the other way, unless it was modeled inside out.
-            let same = m.tris[a.0 as usize][a.1 as usize] == m.tris[b.0 as usize][b.1 as usize];
-            c.join(at(a, 0), at(b, usize::from(!same)));
-            c.join(at(a, 1), at(b, usize::from(same)));
+            meet(&mut c, &m.tris, a, b);
         }
         let mut g = Garment { name: name.into(), ..Default::default() };
         let mut ids: HashMap<usize, u32> = HashMap::new();
@@ -432,6 +450,15 @@ fn name_panels(g: &mut Garment, n: usize, given: impl Fn(usize) -> Option<String
         }
         g.panels.push(Panel { name, ..Default::default() });
     }
+}
+
+/// Makes the corners at both ends of an edge one corner for the two triangles that meet there.
+fn meet(c: &mut Union, tris: &[[u32; 3]], a: &(u32, u8), b: &(u32, u8)) {
+    let at = |x: &(u32, u8), far: usize| x.0 as usize * 3 + (x.1 as usize + far) % 3;
+    // The neighbor runs along the edge the other way, unless it was modeled inside out.
+    let same = tris[a.0 as usize][a.1 as usize] == tris[b.0 as usize][b.1 as usize];
+    c.join(at(a, 0), at(b, usize::from(!same)));
+    c.join(at(a, 1), at(b, usize::from(same)));
 }
 
 /// An edge and the two triangle sides that meet there.
@@ -562,6 +589,27 @@ fn unroll(p: &[V3], tri: &[[usize; 3]]) -> Vec<V2> {
         now = next;
     }
     x
+}
+
+/// Edges in a row, first the row that comes nearest to `spot`, then all others: a front and a back
+/// that meet on both sides are joined on one, or they would close to a tube that can't lie flat.
+pub fn rows(g: &Garment, edges: Vec<[u32; 2]>, spot: V3) -> (Vec<[u32; 2]>, Vec<[u32; 2]>) {
+    let place: HashMap<u32, V3> = g.verts.iter().map(|v| (v.knot, v.p)).collect();
+    let mut at: HashMap<u32, usize> = HashMap::new();
+    let mut u = Union::new(edges.len());
+    for (i, e) in edges.iter().enumerate() {
+        for k in e {
+            let first = *at.entry(*k).or_insert(i);
+            u.join(first, i);
+        }
+    }
+    let far = |e: &[u32; 2]| e.iter().filter_map(|k| place.get(k)).map(|p| len(sub(*p, spot))).fold(f32::MAX, f32::min);
+    let near = (0..edges.len()).min_by(|a, b| far(&edges[*a]).total_cmp(&far(&edges[*b]))).map(|i| u.top(i));
+    let mut out = (Vec::new(), Vec::new());
+    for (i, e) in edges.into_iter().enumerate() {
+        if Some(u.top(i)) == near { out.0.push(e) } else { out.1.push(e) }
+    }
+    out
 }
 
 /// The edges between two panels, to join them.

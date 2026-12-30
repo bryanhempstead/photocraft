@@ -484,6 +484,7 @@ fn draw_line(app: &mut PhotocraftApp, ev: ToolEvent) -> bool {
                 }
             }
             if let Some((id, _)) = active(app) {
+                app.ui.status.clear();
                 set(app, id, json!({"style": "Straight", "kind": "myLine", "line": line, "closed": closed}));
             }
         }

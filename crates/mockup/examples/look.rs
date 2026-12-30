@@ -42,7 +42,7 @@ fn main() {
         art: vec![Art { print, ..Default::default() }, Art { panel: "Left Sleeve".into(), at: [0.0, 6.0], width: 12.0, print, ..Default::default() }],
     };
     if arg(7) == "slides" {
-        for (p, s) in g.slides(0, [0.0, -28.0], 19.0) {
+        for (p, s) in g.slides(0, |p| p[0].hypot(p[1] + 28.0) < 19.0) {
             println!("{} {s:?}", g.panels[p].name);
         }
         for s in &g.seams {

@@ -536,8 +536,7 @@ pub fn draw<P: std::borrow::Borrow<Picture> + Sync>(g: &Garment, look: &Look, pi
     let mut art: Vec<Vec<Placed>> = (0..g.panels.len()).map(|_| Vec::new()).collect();
     for a in look.art.iter().filter(|a| !a.hidden && a.width > 0.01 && a.width < 1e4) {
         let (Some(panel), Some(pic)) = (g.find(&a.panel), pics.get(a.picture).map(|p| p.borrow())) else { continue };
-        let reach = a.width / 2.0 * 1f32.hypot(pic.aspect()) + 0.5;
-        let slides = if a.over { g.slides(panel, a.at, reach) } else { vec![(panel, Slide::STAY)] };
+        let slides = if a.over { g.slides(panel, |uv| a.covers(pic.aspect(), uv)) } else { vec![(panel, Slide::STAY)] };
         for (p, slide) in slides {
             art[p].push(Placed { art: a, pic, slide });
         }
@@ -815,20 +814,49 @@ pub fn place(g: &Garment, view: &View, w: usize, h: usize, panel: usize, uv: V2)
     (p[2] != f32::MIN).then_some([p[0], p[1]])
 }
 
+/// How the cloth around a place on a panel lies in the picture: where that place is, and what 1 cm
+/// to the right and 1 cm up on the panel are there. `None` when it faces away.
+pub fn lie(g: &Garment, view: &View, w: usize, h: usize, panel: usize, uv: V2, reach: f32) -> Option<[V2; 3]> {
+    if let View::Flat { scale, .. } = view {
+        return Some([place(g, view, w, h, panel, uv)?, [*scale, 0.0], [0.0, -scale]]);
+    }
+    let View::Around(cam) = view else { return None };
+    let lens = Lens::new(g, cam, w, h);
+    let mut near: Vec<(f32, &crate::Vertex)> = g.verts.iter().filter(|v| v.panel as usize == panel).map(|v| (dist2(v.uv, uv), v)).collect();
+    near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let n = near.partition_point(|v| v.0 < reach).max(12).min(near.len());
+    // The straight map that fits the folds around it best.
+    let pairs: Vec<(V2, V3)> = near[..n].iter().map(|(_, v)| (sub2(v.uv, uv), lens.project(v.p))).filter(|p| p.1[2] != f32::MIN).collect();
+    let k = 1.0 / pairs.len().max(1) as f32;
+    let (mut a, mut b) = ([0.0f32; 2], [0.0f32; 2]);
+    for (q, p) in &pairs {
+        (0..2).for_each(|i| (a[i], b[i]) = (a[i] + q[i] * k, b[i] + p[i] * k));
+    }
+    let (mut xx, mut xy, mut yy, mut to) = (0.0, 0.0, 0.0, [[0.0f32; 2]; 2]);
+    for (q, p) in &pairs {
+        let (q, p) = (sub2(*q, a), [p[0] - b[0], p[1] - b[1]]);
+        (xx, xy, yy) = (xx + q[0] * q[0], xy + q[0] * q[1], yy + q[1] * q[1]);
+        (0..2).for_each(|i| (0..2).for_each(|j| to[i][j] += q[i] * p[j]));
+    }
+    let det = xx * yy - xy * xy;
+    if det <= 1e-6 {
+        return None;
+    }
+    let right = [0, 1].map(|j| (to[0][j] * yy - to[1][j] * xy) / det);
+    let up = [0, 1].map(|j| (to[1][j] * xx - to[0][j] * xy) / det);
+    let at = [0, 1].map(|j| b[j] - a[0] * right[j] - a[1] * up[j]);
+    // Seen from the front the picture's y runs down, so the turn from right to up is negative.
+    let turn = right[0] * up[1] - right[1] * up[0];
+    (turn < -0.1 * len2(right) * len2(up)).then_some([at, right, up])
+}
+
 /// The uppermost artwork at a place on a panel; `aspects` are the pictures' heights over widths.
 pub fn art_at(g: &Garment, look: &Look, aspects: &[f32], panel: usize, uv: V2) -> Option<usize> {
     look.art.iter().enumerate().rev().filter(|(_, a)| !a.hidden).find_map(|(i, a)| {
         let home = g.find(&a.panel)?;
-        let half = [a.width / 2.0, a.width / 2.0 * aspects.get(a.picture)?];
-        let slides = if a.over { g.slides(home, a.at, len2(half)) } else { vec![(home, Slide::STAY)] };
-        slides
-            .iter()
-            .filter(|(p, _)| *p == panel)
-            .any(|(_, s)| {
-                let q = a.unturned(s.apply(uv));
-                q[0].abs() <= half[0] && q[1].abs() <= half[1]
-            })
-            .then_some(i)
+        let aspect = *aspects.get(a.picture)?;
+        let slides = if a.over { g.slides(home, |uv| a.covers(aspect, uv)) } else { vec![(home, Slide::STAY)] };
+        slides.iter().filter(|(p, _)| *p == panel).any(|(_, s)| a.covers(aspect, s.apply(uv))).then_some(i)
     })
 }
 
@@ -837,6 +865,11 @@ impl Art {
     pub fn unturned(&self, uv: V2) -> V2 {
         let (q, (s, c)) = (sub2(uv, self.at), self.turn.to_radians().sin_cos());
         [c * q[0] + s * q[1], c * q[1] - s * q[0]]
+    }
+    /// Whether it covers a place on its panel, also beyond the panel's edge.
+    pub fn covers(&self, aspect: f32, uv: V2) -> bool {
+        let q = self.unturned(uv);
+        q[0].abs() <= self.width / 2.0 && q[1].abs() <= self.width / 2.0 * aspect
     }
     /// And back.
     pub fn turned(&self, p: V2) -> V2 {

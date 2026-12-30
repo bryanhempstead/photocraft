@@ -318,17 +318,18 @@ fn grow_similar(s: &mut Session, p: &Value, contiguous: bool) -> Result<Value> {
     let (area, px) = sample_pixels(s, b(p, "sampleAllLayers", false))?;
     let (_, m) = current_mask(&s.active().ok_or(EngineError::NoDocument)?.doc);
     let byte = |q: &[f32; 4]| q.map(|v| (v * 255.0).round() as u8);
-    // Like the Magic Wand on the selection's average color (measured in Photoshop).
-    let (mut sum, mut n) = ([0.0f64; 4], 0.0f64);
+    // What the Magic Wand compares, from the lowest to the highest value selected and the tolerance
+    // beyond both (measured in Photoshop; exact but for a tolerance of 0, where it picks fewer).
+    let (mut lo, mut hi) = ([i32::MAX; 7], [i32::MIN; 7]);
     for (q, _) in px.iter().zip(&m).filter(|(_, v)| **v >= 0.5) {
-        sum.iter_mut().zip(byte(q)).for_each(|(s, v)| *s += f64::from(v));
-        n += 1.0;
+        for (k, v) in sel::wand_features(byte(q)).into_iter().enumerate() {
+            (lo[k], hi[k]) = (lo[k].min(v), hi[k].max(v));
+        }
     }
-    if n == 0.0 {
+    if lo[0] > hi[0] {
         return Err(EngineError::Other("selection is empty".into()));
     }
-    let mean = sel::wand_features(sum.map(|s| (s / n).round() as u8));
-    let inside = |q: &[f32; 4]| sel::wand_distance(byte(q), &mean) <= tol;
+    let inside = |q: &[f32; 4]| sel::wand_features(byte(q)).iter().zip(lo.iter().zip(&hi)).all(|(v, (lo, hi))| (lo - tol..=hi + tol).contains(v));
     let (w, h) = (area.width() as usize, area.height() as usize);
     let mut out: Vec<f32> = m.iter().map(|v| if *v >= 0.5 { 1.0 } else { 0.0 }).collect();
     if contiguous {
@@ -463,6 +464,28 @@ mod tests {
 
     fn coverage(s: &Session, x: i32, y: i32) -> f32 {
         s.active().unwrap().doc.selection.as_ref().map_or(0.0, |m| m.sample_channel(x, y, 0))
+    }
+
+    /// Two far grays picked: everything between them counts, and the tolerance beyond both ends.
+    #[test]
+    fn grow_and_similar_take_the_whole_range_selected() {
+        let mut s = session();
+        s.edit("ramp", |doc, _| {
+            let bg = doc.layers[0].surface_mut().unwrap();
+            for x in 0..40 {
+                let v = x as f32 * 5.0 / 255.0;
+                bg.fill_rect(Rect::new(x, 0, x + 1, 30), &[v, v, v, 1.0]);
+            }
+            Ok(())
+        })
+        .unwrap();
+        for cmd in ["select.similar", "select.grow"] {
+            s.execute("select.rect", json!({"x": 10, "y": 10, "width": 1, "height": 1})).unwrap();
+            s.execute("select.rect", json!({"x": 30, "y": 10, "width": 1, "height": 1, "mode": "add"})).unwrap();
+            s.execute(cmd, json!({"tolerance": 10})).unwrap();
+            let on: Vec<i32> = (0..40).filter(|x| coverage(&s, *x, 10) > 0.5).collect();
+            assert_eq!(on, (8..=32).collect::<Vec<_>>(), "{cmd}");
+        }
     }
 
     #[test]

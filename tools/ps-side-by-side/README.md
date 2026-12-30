@@ -9,6 +9,7 @@ The same steps on made-up documents in both apps, and the differences. Findings:
     python3 tools/ps-side-by-side/selections.py  # drawn selections, pixel by pixel
     python3 tools/ps-side-by-side/modify.py      # Select > Modify
     python3 tools/ps-side-by-side/wand.py        # Magic Wand, Grow, Similar
+    python3 tools/ps-side-by-side/grow.py        # the rule Grow and Similar follow
 
 Needs a Mac with Photoshop and Python with Pillow. It opens Photoshop and closes only its own documents. Photoshop's answers
 are kept in `target/ps-side-by-side/pscache` (delete that folder after changing `steps.jsx`); the last three take `-pc` to
