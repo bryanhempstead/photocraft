@@ -158,7 +158,8 @@ impl ImageSourceData {
             info.write_body(&mut data, version)?;
             blocks.push(padded_block(self.layer_info_key, data));
         }
-        if let Some(m) = &self.global_layer_mask {
+        // Photoshop refuses a TIFF with an empty `LMsk` block (a PSD may have one).
+        if let Some(m) = self.global_layer_mask.as_ref().filter(|m| !m.data.is_empty()) {
             blocks.push(padded_block(*b"LMsk", m.data.clone()));
         }
         for b in &self.global_blocks {
@@ -437,6 +438,23 @@ pub mod transcode {
                 self.u32()?;
             }
             self.rest()
+        }
+
+        /// The Blend If ranges: four bytes each (black low, black high, white low, white high),
+        /// which Photoshop stores in the same order in little-endian data. PhotoCraft used to
+        /// write each range reversed; a range whose black is above its white is one of those.
+        fn blend_ranges(&mut self) -> Result<()> {
+            let n = self.remaining();
+            let b = self.r.bytes(n)?;
+            let reversed = self.from.is_little() && b.as_chunks::<4>().0.iter().any(|c| matches!(c, [black, _, _, white] if black > white));
+            for c in b.chunks(4) {
+                if reversed && c.len() == 4 {
+                    self.out.extend(c.iter().rev());
+                } else {
+                    self.out.extend_from_slice(c);
+                }
+            }
+            Ok(())
         }
 
         /// A Photoshop Unicode string: u32 count + UTF-16 units.
@@ -997,7 +1015,7 @@ pub mod transcode {
                         Ok(())
                     })?;
                     mask_heights = mh;
-                    t.sized_region(false, |x| x.u32s_to_end())?;
+                    t.sized_region(false, |x| x.blend_ranges())?;
                     t.pascal(4)?;
                     t.blocks()
                 })?;
@@ -1538,6 +1556,30 @@ pub mod transcode {
             self.u16s_to_end()
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Measured with Photoshop 2026: Blend If 10/20–230/240 and 30/40–210/220 is stored in the
+        /// same byte order in both kinds of TIFF. Reversed, Photoshop hides every layer.
+        #[test]
+        fn blend_if_ranges_are_not_byte_swapped() {
+            let ranges = [10u8, 20, 230, 240, 30, 40, 210, 220, 0, 0, 255, 255, 0, 0, 255, 255];
+            let mut old = Vec::new();
+            for c in ranges.chunks(4) {
+                old.extend(c.iter().rev());
+            }
+            let run = |data: &[u8], from, to| {
+                let mut t = Tx::new(data, Version::Psd, from, to);
+                t.blend_ranges().unwrap();
+                t.finish().0
+            };
+            assert_eq!(run(&ranges, ByteOrder::Big, ByteOrder::Little), ranges);
+            assert_eq!(run(&ranges, ByteOrder::Little, ByteOrder::Big), ranges);
+            assert_eq!(run(&old, ByteOrder::Little, ByteOrder::Big), ranges, "files PhotoCraft wrote before are repaired");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1557,6 +1599,8 @@ mod tests {
     fn known(d: &ImageSourceData) -> ImageSourceData {
         let mut d = d.clone();
         d.byte_order = ByteOrder::Big;
+        // An empty global mask is left out: Photoshop refuses the file otherwise.
+        d.global_layer_mask = d.global_layer_mask.filter(|m| !m.data.is_empty());
         d.global_blocks.retain(|b| !UNKNOWN.contains(&&b.key));
         if d.layer_info.is_none() {
             d.layer_info_key = *b"Layr";
@@ -1844,6 +1888,12 @@ mod tests {
                 assert_ne!(big, little, "{}", String::from_utf8_lossy(&key));
             }
         }
+    }
+
+    #[test]
+    fn an_empty_global_mask_is_not_written() {
+        let d = ImageSourceData { global_layer_mask: Some(GlobalLayerMask::default()), ..Default::default() };
+        assert_eq!(d.to_bytes(ByteOrder::Little).unwrap().0.len(), 36);
     }
 
     #[test]

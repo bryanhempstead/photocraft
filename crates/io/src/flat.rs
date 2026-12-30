@@ -87,7 +87,8 @@ pub(crate) fn image_to_document(name: &str, img: &Image) -> Result<ImportResult,
         }
     }
     s.prune();
-    let mut bg = Layer::new("Background", LayerContent::Raster(s));
+    // An image with transparency is a plain layer, not a Background (as in Photoshop).
+    let mut bg = Layer::new(if img.layout().has_alpha() { "Layer 1" } else { "Background" }, LayerContent::Raster(s));
     if !img.layout().has_alpha() {
         bg.locks.transparency = true;
         bg.locks.position = true;

@@ -90,6 +90,8 @@ pub(crate) fn scan_metadata(b: &[u8]) -> JpegMeta {
         }
         i += 2 + len;
     }
+    // Photoshop writes the resolution only in the EXIF, and reads it there first.
+    m.dpi = m.exif.as_deref().and_then(crate::orientation::exif_resolution).or(m.dpi);
     if !icc_parts.is_empty() {
         icc_parts.sort_by_key(|p| p.0);
         let total = icc_parts[0].1 as usize;
@@ -250,7 +252,13 @@ pub(crate) fn encode(src: &Image, plan: Plan, opts: &EncodeOptions) -> Result<Ve
         }
         // Metadata too large for its one segment is left out (and reported by the fidelity
         // warnings) rather than failing the whole export.
-        if let Some(seg) = img.meta.exif.as_deref().and_then(exif_segment) {
+        if let Some(seg) = img
+            .meta
+            .exif
+            .as_deref()
+            .map(|e| img.meta.dpi.map_or(e.into(), |dpi| crate::orientation::exif_with_resolution(e, dpi)))
+            .and_then(|e| exif_segment(&e))
+        {
             enc.add_app_segment(1, &seg).map_err(e)?;
         }
         if let Some(seg) = img.meta.xmp.as_deref().and_then(xmp_segment) {

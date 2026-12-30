@@ -26,6 +26,10 @@ const TAG_ORIENTATION: u16 = 274;
 /// (written by some cameras and tools).
 const TYPE_SHORT: u16 = 3;
 const TYPE_LONG: u16 = 4;
+const TYPE_RATIONAL: u16 = 5;
+const TAG_X_RESOLUTION: u16 = 282;
+const TAG_Y_RESOLUTION: u16 = 283;
+const TAG_RESOLUTION_UNIT: u16 = 296;
 /// Bytes per IFD entry.
 const ENTRY: usize = 12;
 /// The TIFF header is 8 bytes, so no IFD can start before it.
@@ -193,6 +197,67 @@ pub fn upright_exif(exif: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Where IFD0 keeps the X and Y resolution (two rationals) and the unit's SHORT, if any.
+fn resolution_slots(b: &[u8]) -> Option<(Order, [usize; 2], Option<usize>)> {
+    let (order, first, count, entry_bytes, big_tiff) = ifd0_entries(b)?;
+    if big_tiff {
+        return None;
+    }
+    let entry = |tag: u16, ty: u16| {
+        let e = (0..count).filter_map(|i| first.checked_add(i.checked_mul(entry_bytes)?)).find(|&e| order.u16(b, e) == Some(tag))?;
+        (order.u16(b, e.checked_add(2)?)? == ty && order.u32(b, e.checked_add(4)?)? == 1).then_some(())?;
+        e.checked_add(8)
+    };
+    let rational = |tag| {
+        let at = usize::try_from(order.u32(b, entry(tag, TYPE_RATIONAL)?)?).ok()?;
+        b.get(at..at.checked_add(8)?).map(|_| at)
+    };
+    Some((order, [rational(TAG_X_RESOLUTION)?, rational(TAG_Y_RESOLUTION)?], entry(TAG_RESOLUTION_UNIT, TYPE_SHORT)))
+}
+
+/// The resolution in an EXIF block, in pixels per inch.
+pub fn exif_resolution(exif: &[u8]) -> Option<(f32, f32)> {
+    let b = tiff_body(exif);
+    let (order, [x, y], unit) = resolution_slots(b)?;
+    let scale = match unit.and_then(|at| order.u16(b, at)).unwrap_or(2) {
+        2 => 1.0,
+        3 => 2.54,
+        _ => return None,
+    };
+    let read = |at: usize| {
+        let v = f64::from(order.u32(b, at)?) / f64::from(order.u32(b, at.checked_add(4)?)?) * scale;
+        (v.is_finite() && v > 0.0).then_some(v as f32)
+    };
+    Some((read(x)?, read(y)?))
+}
+
+/// `exif` with its resolution, when it records one, set to `dpi` pixels per inch.
+pub fn exif_with_resolution(exif: &[u8], dpi: (f32, f32)) -> Cow<'_, [u8]> {
+    if exif_resolution(exif) == Some(dpi) {
+        return Cow::Borrowed(exif);
+    }
+    let body = tiff_body(exif);
+    let prefix = exif.len() - body.len();
+    let Some((order, [x, y], unit)) = resolution_slots(body) else {
+        return Cow::Borrowed(exif);
+    };
+    let mut out = exif.to_vec();
+    let mut put = |at: usize, bytes: &[u8]| {
+        if let Some(slot) = out.get_mut(prefix + at..prefix + at + bytes.len()) {
+            slot.copy_from_slice(bytes);
+        }
+    };
+    let u32b = |v: u32| if matches!(order, Order::Little) { v.to_le_bytes() } else { v.to_be_bytes() };
+    for (at, v) in [(x, dpi.0), (y, dpi.1)] {
+        put(at, &u32b((f64::from(v) * 10_000.0).round() as u32));
+        put(at + 4, &u32b(10_000));
+    }
+    if let Some(at) = unit {
+        put(at, &if matches!(order, Order::Little) { 2u16.to_le_bytes() } else { 2u16.to_be_bytes() });
+    }
+    Cow::Owned(out)
+}
+
 /// `xmp` with any `tiff:Orientation` (attribute or element form) set to 1,
 /// borrowed when there is nothing to change.
 pub fn upright_xmp(xmp: &str) -> Cow<'_, str> {
@@ -353,6 +418,51 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An EXIF block holding only a resolution of `num`/10000 in `unit` (2 = inch, 3 = cm).
+    fn res_exif(num: u32, unit: u16) -> Vec<u8> {
+        let mut b = b"MM\0*\0\0\0\x08\0\x03".to_vec();
+        for (tag, at) in [(TAG_X_RESOLUTION, 50u32), (TAG_Y_RESOLUTION, 58)] {
+            b.extend([tag.to_be_bytes(), TYPE_RATIONAL.to_be_bytes()].concat());
+            b.extend([1u32.to_be_bytes(), at.to_be_bytes()].concat());
+        }
+        b.extend([TAG_RESOLUTION_UNIT.to_be_bytes(), TYPE_SHORT.to_be_bytes()].concat());
+        b.extend([&1u32.to_be_bytes()[..], &unit.to_be_bytes(), &[0; 6]].concat());
+        for _ in 0..2 {
+            b.extend([num.to_be_bytes(), 10_000u32.to_be_bytes()].concat());
+        }
+        b
+    }
+
+    #[test]
+    fn exif_resolution_reads_and_rewrites() {
+        assert_eq!(exif_resolution(&res_exif(3_000_000, 2)), Some((300.0, 300.0)));
+        assert_eq!(exif_resolution(&res_exif(1_000_000, 3)), Some((254.0, 254.0)));
+        assert_eq!(exif_resolution(&res_exif(0, 2)), None);
+        for unit in [2, 3] {
+            assert_eq!(exif_with_resolution(&res_exif(720_000, unit), (300.0, 300.0)).as_ref(), res_exif(3_000_000, 2));
+        }
+        // Damaged blocks are left alone.
+        let whole = res_exif(720_000, 2);
+        for n in 0..whole.len() {
+            assert_eq!(exif_with_resolution(&whole[..n], (300.0, 300.0)).as_ref(), &whole[..n]);
+        }
+    }
+
+    /// Photoshop 2026 takes a JPEG's resolution from the EXIF before the JFIF header.
+    #[test]
+    fn a_jpegs_exif_resolution_wins_and_follows_the_document() {
+        use crate::{ChannelLayout, EncodeOptions, Format, SampleType};
+        let mut img = Image::from_raw(2, 2, ChannelLayout::Rgb, SampleType::U8, vec![9; 12]).unwrap();
+        img.meta.exif = Some(res_exif(720_000, 2));
+        img.meta.dpi = Some((300.0, 300.0));
+        let back = crate::decode(&crate::encode(&img, Format::Jpeg, &EncodeOptions::default()).unwrap()).unwrap();
+        assert_eq!(back.meta.exif, Some(res_exif(3_000_000, 2)));
+        assert_eq!(back.meta.dpi, Some((300.0, 300.0)));
+        img.meta.dpi = None;
+        let back = crate::decode(&crate::encode(&img, Format::Jpeg, &EncodeOptions::default()).unwrap()).unwrap();
+        assert_eq!(back.meta.dpi, Some((72.0, 72.0)), "no JFIF density: the EXIF's");
+    }
 
     #[test]
     fn an_impossible_allocation_is_an_error_not_an_abort() {
