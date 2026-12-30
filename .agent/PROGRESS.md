@@ -7,6 +7,9 @@ and the Adobe colour data on his Mac are allowed at runtime, nothing Adobe commi
 Commit on `main`; `origin` = github.com/bryanhempstead/photocraft (his fork), `upstream` = storytold.
 
 ## Open
+- [ ] (claude, 2026-12-30) **Install: waits for Bryan's yes.** Signed build of 7423026cf with the four items below: `target/macos-package/PhotoCraft.app`
+  (opened and used once). Move the old app to `target/previous-app` first. All tests of the touched crates pass; still failing from before:
+  `crates/paint/src/brush_tests.rs:351` does not compile, `cargo xtask wasm` (rayon in algo).
 - [x] (claude, 2026-12-26) **Shape Pattern: editable pattern fills with presets** (not installed; installing needs Bryan's yes).
   Layer › New Fill Layer › Shape Pattern… fills the selection, active shape or canvas; Window › Shape Pattern, a double-click on
   the layer's thumbnail, or Properties › Edit Pattern… reopens it. It is a shape layer whose `LiveShape::Pattern` holds the
