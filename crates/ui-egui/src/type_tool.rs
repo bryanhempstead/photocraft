@@ -117,9 +117,35 @@ pub fn edit_active(app: &mut PhotocraftApp) -> Result<(), String> {
     Ok(())
 }
 
-fn hit_offset(app: &mut PhotocraftApp, id: LayerId, x: f64, y: f64) -> usize {
+/// How the layer's text is bent (Warp Text, Text Shape), cached like [`layout`].
+pub(crate) fn bend(app: &mut PhotocraftApp, id: LayerId) -> Option<photocraft_text::warp::Warp> {
+    let (l, ..) = layout(app, id)?;
+    let st = app.session.active()?;
+    let key = (st.doc.id.0, st.revision, id.0);
+    if let Some((k, w)) = &app.type_bend
+        && *k == key
+    {
+        return w.clone();
+    }
+    let w = photocraft_text::render::layout_form(&l, text_layer(&st.doc, id)?);
+    app.type_bend = Some((key, w.clone()));
+    w
+}
+
+pub(crate) fn hit_offset(app: &mut PhotocraftApp, id: LayerId, x: f64, y: f64) -> usize {
     let Some((l, aff, text)) = layout(app, id) else { return 0 };
     let (tx, ty) = to_text(&aff, x, y);
+    if let Some(w) = bend(app, id) {
+        // The letter whose drawn middle is nearest, before or after it.
+        let at = |c: &photocraft_text::ClusterInfo, k: f32| {
+            let y = l.lines.get(c.line).map_or(0.0, |l| l.baseline + (l.descent - l.ascent) / 2.0);
+            let (x, y) = l.to_text(c.x + c.advance * k, y);
+            let p = w.apply(f64::from(x), f64::from(y));
+            (p.0 - f64::from(tx)).hypot(p.1 - f64::from(ty))
+        };
+        let near = l.clusters.iter().min_by(|a, b| at(a, 0.5).total_cmp(&at(b, 0.5)));
+        return near.map_or(0, |c| photocraft_text::char_index(&text, if (at(c, 0.0) < at(c, 1.0)) != c.rtl { c.range.start } else { c.range.end }));
+    }
     photocraft_text::hit_char(&l, &text, tx, ty).0
 }
 
@@ -562,16 +588,28 @@ pub fn draw_overlay(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &ViewX
     let Some(ed) = app.ui.text_edit.clone() else { return };
     let id = LayerId(ed.layer);
     let Some((l, aff, text)) = layout(app, id) else { return };
+    let bend = bend(app, id);
     let t = crate::theme::Tokens::get(painter.ctx());
     // Text space → screen.
     let scr_t = |x: f32, y: f32| -> Pos2 {
         let p = aff.apply(Point::new(x as f64, y as f64));
         xf.to_screen(p.x as f32, p.y as f32)
     };
-    // Line space (lines, clusters, carets) → screen: vertical type turns it 90° clockwise.
+    // Line space (lines, clusters, carets) → screen: vertical type turns it 90° clockwise. Bent
+    // text takes its caret and selection along.
     let scr = |x: f32, y: f32| -> Pos2 {
         let (x, y) = l.to_text(x, y);
+        let (x, y) = bend.as_ref().map_or((x, y), |w| {
+            let p = w.apply(f64::from(x), f64::from(y));
+            (p.0 as f32, p.1 as f32)
+        });
         scr_t(x, y)
+    };
+    // Along a line of text, in as many pieces as a bend needs.
+    let along = |x0: f32, x1: f32, y: f32, stroke: Stroke| {
+        let n = if bend.is_some() { 48 } else { 1 };
+        let pts = (0..=n).map(|i| scr(x0 + (x1 - x0) * i as f32 / n as f32, y)).collect();
+        painter.add(egui::Shape::line(pts, stroke));
     };
     // Tell the OS where the caret is: this is what enables the IME and places its candidate window.
     {
@@ -600,7 +638,7 @@ pub fn draw_overlay(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &ViewX
             for ln in &l.lines {
                 // Horizontal: just under the baseline; vertical: the column's centre line.
                 let y = if l.vertical { ln.baseline } else { ln.baseline + ln.descent * 0.25 };
-                painter.line_segment([scr(ln.x0.min(0.0), y), scr(ln.x1.max(ln.x0 + 1.0), y)], Stroke::new(1.0, t.accent.gamma_multiply(0.8)));
+                along(if bend.is_some() { ln.x0 } else { ln.x0.min(0.0) }, ln.x1.max(ln.x0 + 1.0), y, Stroke::new(1.0, t.accent.gamma_multiply(0.8)));
             }
         }
     }
@@ -613,7 +651,7 @@ pub fn draw_overlay(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &ViewX
             let (x0, x1) = xs.iter().fold((f32::MAX, f32::MIN), |(lo, hi), (p, q)| (lo.min(*p), hi.max(*q)));
             if x0 < x1 {
                 let y = ln.baseline + ln.descent * 0.5;
-                painter.line_segment([scr(x0, y), scr(x1, y)], Stroke::new(1.5, t.accent));
+                along(x0, x1, y, Stroke::new(1.5, t.accent));
             }
         }
     }
@@ -632,7 +670,11 @@ pub fn draw_overlay(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &ViewX
             }
             if x0 < x1 {
                 let (top, bot) = (ln.baseline - ln.ascent, ln.baseline + ln.descent);
-                painter.add(egui::Shape::convex_polygon(vec![scr(x0, top), scr(x1, top), scr(x1, bot), scr(x0, bot)], fill, Stroke::NONE));
+                let n = if bend.is_some() { 48 } else { 1 };
+                for i in 0..n {
+                    let (a, b) = (x0 + (x1 - x0) * i as f32 / n as f32, x0 + (x1 - x0) * (i + 1) as f32 / n as f32);
+                    painter.add(egui::Shape::convex_polygon(vec![scr(a, top), scr(b, top), scr(b, bot), scr(a, bot)], fill, Stroke::NONE));
+                }
             }
         }
     } else {
@@ -1061,6 +1103,7 @@ fn cell_width(avail: f32, n: usize) -> f32 {
 pub fn type_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     type_sections(app, ui, true, true);
     type_options(app, ui);
+    crate::text_shape_ui::properties(app, ui);
 }
 
 /// Window › Character / Paragraph (#150): the same controls as Properties, in their own dock

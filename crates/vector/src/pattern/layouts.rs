@@ -3,15 +3,35 @@
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
-use photocraft_doc::pattern_fill::{ControlKind, PatternEdge, PatternFill, PatternLayout, PatternShape};
+use photocraft_doc::pattern_fill::{ControlKind, PatternEdge, PatternFill, PatternLayout, PatternOrder};
 
 use super::area::Area;
-use super::{MAX_SHAPES, P, Rng, bounds, dist, points, pull, turn, unit_shape};
+use super::{MAX_SHAPES, P, Rng, bounds, dist, pull, turn, unit_extent};
 
 pub struct Spot {
     pub at: P,
     /// Degrees of the ring, spiral, row or flow here.
     pub turn: f64,
+    /// Which of the pattern's shapes stands here.
+    pub kind: usize,
+}
+
+/// Whose turn it is at a place: `row` and `along` count from the layout's start.
+fn kind(s: &PatternFill, row: i64, along: i64) -> usize {
+    let n = s.mix.len().max(1) as i64;
+    let i = match s.order {
+        PatternOrder::Alternate => row.wrapping_add(along),
+        PatternOrder::Rows => row,
+        PatternOrder::Columns => along,
+        PatternOrder::Random => return Rng::new(s.seed ^ (row as u32).wrapping_mul(0x9e37_79b1) ^ (along as u32).wrapping_mul(0x85eb_ca77)).below(n as usize),
+    };
+    i.rem_euclid(n) as usize
+}
+
+/// How far a row is moved along, in spacings.
+fn row_shift(s: &PatternFill, row: i64) -> f64 {
+    let own = if s.layout == PatternLayout::Hex { 0.5 } else { 0.0 };
+    s.row_shift.unwrap_or(own) * if s.row_step { row as f64 } else { row.rem_euclid(2) as f64 }
 }
 
 /// The layout's own frame: its middle, its turn, and the area's box seen from there.
@@ -45,16 +65,15 @@ impl Frame {
 
 /// Lattice positions along one axis: as many shapes `w` wide as fit between the margins, centred,
 /// plus enough more to cover the whole box.
-fn stations((lo, hi): (f64, f64), step: f64, w: f64, margin: f64) -> impl Iterator<Item = f64> + Clone {
+fn stations((lo, hi): (f64, f64), step: f64, w: f64, margin: f64) -> impl Iterator<Item = (i64, f64)> + Clone {
     let mid = (lo + hi) / 2.0;
     let n = (((hi - lo) - 2.0 * margin - w) / step + 1e-6).floor().max(0.0) as i64;
     let extra = ((margin + w) / step).ceil().min(400.0) as i64 + 1;
-    (-extra..=n + extra).map(move |i| mid + (i as f64 - n as f64 / 2.0) * step)
+    (-extra..=n + extra).map(move |i| (i + extra, mid + (i as f64 - n as f64 / 2.0) * step))
 }
 
 fn extent(s: &PatternFill) -> [f64; 2] {
-    let pts = points(&unit_shape(s.shape, s), 0.01).into_iter().map(|p| turn(p, s.spin));
-    bounds(pts).map_or([s.size; 2], |b| [(b.2 - b.0) * s.size, (b.3 - b.1) * s.size])
+    unit_extent(s).map_or([s.size; 2], |b| b.map(|v| v * s.size))
 }
 
 /// Stretches the spacing so the outer rows of a grid end on the margin line of an upright rectangle,
@@ -92,30 +111,42 @@ pub fn spots(s: &PatternFill, area: &Area) -> Vec<Spot> {
     let [sx, sy] = s.spacing;
     let most = 16 * MAX_SHAPES;
     let f = Frame::new(s, area, if s.layout == PatternLayout::Diamond { 45.0 } else { 0.0 });
-    let spot = |p: P, turn: f64| Spot { at: f.out(p), turn: turn + f.angle };
+    let spot = |p: P, turn: f64, kind: usize| Spot { at: f.out(p), turn: turn + f.angle, kind };
     let from_middle = |deg: f64, r: f64| turn((r, 0.0), deg);
     match s.layout {
         PatternLayout::Grid | PatternLayout::Hex | PatternLayout::Diamond => {
             let [w, h] = extent(s);
             let xs = stations(f.x, sx, w, s.margin);
-            let half = if s.layout == PatternLayout::Hex { sx / 2.0 } else { 0.0 };
             stations(f.y, sy, h, s.margin)
-                .enumerate()
-                .flat_map(|(j, y)| xs.clone().map(move |x| (x + if j % 2 == 1 { half } else { 0.0 }, y)))
+                .flat_map(|(j, y)| {
+                    let shift = row_shift(s, j);
+                    // Whole spacings only change which shape stands where: the row keeps covering the area.
+                    let whole = shift.floor();
+                    xs.clone().map(move |(i, x)| {
+                        let up = if i.rem_euclid(2) == 1 { s.column_shift * sy } else { 0.0 };
+                        ((x + (shift - whole) * sx, y + up), kind(s, j, i - whole as i64))
+                    })
+                })
                 .take(most)
-                .map(|p| spot(p, 0.0))
+                .map(|(p, k)| spot(p, 0.0, k))
                 .collect()
         }
         PatternLayout::Rings => {
-            let mut out = vec![spot((0.0, 0.0), 0.0)];
+            let mut out = vec![spot((0.0, 0.0), 0.0, kind(s, 0, 0))];
             for j in 1..=(f.reach() / sy).ceil() as usize {
                 let r = j as f64 * sy;
-                let n = (TAU * r / sx).round().max(1.0) as usize;
+                // Whole turns of the mix, so that a ring closes on itself.
+                let set = if matches!(s.order, PatternOrder::Alternate | PatternOrder::Columns) { s.mix.len().max(1) } else { 1 };
+                let n = ((TAU * r / sx / set as f64).round().max(1.0) as usize) * set;
                 let step = 360.0 / n as f64;
-                let start = if j % 2 == 1 { 0.0 } else { step / 2.0 };
+                let start = match s.row_shift {
+                    Some(_) => row_shift(s, j as i64) * step,
+                    None if j % 2 == 1 => 0.0,
+                    None => step / 2.0,
+                };
                 out.extend((0..n).map(|i| {
                     let a = start + i as f64 * step - 90.0;
-                    spot(from_middle(a, r), a + 90.0)
+                    spot(from_middle(a, r), a + 90.0, kind(s, j as i64, i as i64))
                 }));
                 if out.len() > most {
                     break;
@@ -128,7 +159,7 @@ pub fn spots(s: &PatternFill, area: &Area) -> Vec<Spot> {
             let (mut a, reach, mut out) = (sx / sy.max(1e-9) * 0.5, f.reach(), Vec::new());
             while grow * a <= reach && out.len() < most {
                 let r = grow * a;
-                out.push(spot(from_middle(a.to_degrees(), r), a.to_degrees() + r.atan2(grow).to_degrees()));
+                out.push(spot(from_middle(a.to_degrees(), r), a.to_degrees() + r.atan2(grow).to_degrees(), kind(s, (a / TAU) as i64, out.len() as i64)));
                 a += sx / r.hypot(grow);
             }
             out
@@ -138,20 +169,22 @@ pub fn spots(s: &PatternFill, area: &Area) -> Vec<Spot> {
             (0..most)
                 .map(|n| (n as f64 * 137.507_764_05, grow * (n as f64 + 0.5).sqrt()))
                 .take_while(|(_, r)| *r <= reach)
-                .map(|(a, r)| spot(from_middle(a, r), a))
+                .enumerate()
+                .map(|(i, (a, r))| spot(from_middle(a, r), a, kind(s, 0, i as i64)))
                 .collect()
         }
         PatternLayout::Random => {
             let mut rng = Rng::new(s.seed);
-            scatter(&f, s.spacing, &mut rng).into_iter().map(|p| spot(p, 0.0)).collect()
+            scatter(&f, s.spacing, &mut rng).into_iter().enumerate().map(|(i, p)| spot(p, 0.0, kind(s, 0, i as i64))).collect()
         }
         PatternLayout::Outline => {
             let across = extent(s)[1];
-            let mut out = Vec::new();
+            let (mut out, mut row) = (Vec::new(), 0);
             let mut d = s.margin + across / 2.0;
             while d <= area.inradius && out.len() < most {
                 for l in area.lines_at(d) {
-                    along(&l, true, sx, &mut out);
+                    along(&l, true, s, row, &mut out);
+                    row += 1;
                 }
                 d += sy;
             }
@@ -198,7 +231,8 @@ pub fn scatter(f: &Frame, [sx, sy]: [f64; 2], rng: &mut Rng) -> Vec<P> {
 }
 
 /// Spots every `step` (about) along a line.
-fn along(l: &[P], closed: bool, step: f64, out: &mut Vec<Spot>) {
+fn along(l: &[P], closed: bool, s: &PatternFill, row: i64, out: &mut Vec<Spot>) {
+    let step = s.spacing[0];
     let mut pts = l.to_vec();
     if closed {
         pts.extend(l.first());
@@ -223,7 +257,7 @@ fn along(l: &[P], closed: bool, step: f64, out: &mut Vec<Spot>) {
     for i in 0..n as usize {
         let d = start + i as f64 * step;
         let (a, b) = (at(d - step * 0.2), at(d + step * 0.2));
-        out.push(Spot { at: at(d), turn: (b.1 - a.1).atan2(b.0 - a.0).to_degrees() });
+        out.push(Spot { at: at(d), turn: (b.1 - a.1).atan2(b.0 - a.0).to_degrees(), kind: kind(s, row, i as i64) });
     }
 }
 
@@ -262,7 +296,7 @@ fn flow(s: &PatternFill, area: &Area) -> Vec<Spot> {
         .collect();
     let w = extent(s);
     // Rows stop where their shapes would cross the margin, or run past it to be cut there.
-    let need = if s.edge == PatternEdge::Cut { -sx } else { s.margin + if s.shape == PatternShape::Circle { w[1] / 2.0 } else { w[1] * 0.5 } };
+    let need = if s.edge == PatternEdge::Cut { -sx } else { s.margin + w[1] / 2.0 };
     let step = (sy * 0.25).min(sx * 0.5);
     let mut near: HashMap<(i64, i64), Vec<P>> = HashMap::new();
     let key = |p: P| ((p.0 / sy).floor() as i64, (p.1 / sy).floor() as i64);
@@ -275,7 +309,7 @@ fn flow(s: &PatternFill, area: &Area) -> Vec<Spot> {
     let across = ((area.bounds.2 - area.bounds.0) / sy).ceil().min(200.0) as usize;
     let down = ((area.bounds.3 - area.bounds.1) / sy).ceil().min(200.0) as usize;
     let mut rest = (0..across * down).map(|i| (area.bounds.0 + ((i % across) as f64 + 0.5) * sy, area.bounds.1 + ((i / across) as f64 + 0.5) * sy));
-    let (mut out, mut steps) = (Vec::new(), 0usize);
+    let (mut out, mut steps, mut row) = (Vec::new(), 0usize, 0);
     while let Some(seed) = seeds.pop_front().or_else(|| rest.next()) {
         if out.len() >= 2 * MAX_SHAPES || steps > 400_000 {
             break;
@@ -320,7 +354,8 @@ fn flow(s: &PatternFill, area: &Area) -> Vec<Spot> {
                 seeds.push_back((p.0 + v.1 * sy, p.1 - v.0 * sy));
             }
         }
-        along(&line, false, sx, &mut out);
+        along(&line, false, s, row, &mut out);
+        row += 1;
     }
     out
 }

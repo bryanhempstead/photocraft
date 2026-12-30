@@ -230,3 +230,33 @@ fn a_saved_file_keeps_the_settings() {
     let doc = photocraft_format::load_from_bytes(&bytes).unwrap();
     assert_eq!(doc.walk().iter().find_map(|(_, _, l)| of(l)), Some(&before));
 }
+
+#[test]
+fn several_shapes_with_an_order_and_offsets() {
+    let mut s = session(600, 400);
+    s.execute(CREATE, json!({"layout": "grid", "mix": [{"shape": "circle"}, {"shape": "star", "sides": 5, "size": 0.5}], "order": "rows", "rowShift": 0.5}))
+        .unwrap();
+    let f = fill(&s);
+    assert_eq!((f.mix.len(), f.mix[1].shape, f.mix[1].size, f.row_shift), (2, PatternShape::Star, 0.5, Some(0.5)));
+    assert!(f.auto && ink(&s, Rect::new(0, 0, 600, 400)) > 0.15);
+    // The pattern's own shape is the first of the mix.
+    s.execute(SET, json!({"shape": "polygon", "sides": 3})).unwrap();
+    assert_eq!((fill(&s).mix[0].shape, fill(&s).mix[0].sides, fill(&s).mix.len()), (PatternShape::Polygon, 3, 2));
+    s.execute("shape.create", json!({"kind": "ellipse", "rect": [0, 0, 50, 50]})).unwrap();
+    let (own, pattern) = {
+        let d = s.active().unwrap();
+        let p = d.doc.walk().into_iter().find(|(_, _, l)| of(l).is_some()).unwrap().2.id;
+        (d.active_layer.unwrap().0, p.0)
+    };
+    s.execute("layer.select", json!({"layer": pattern})).unwrap();
+    s.execute(SET, json!({"customFrom": own, "piece": 1})).unwrap();
+    assert!(fill(&s).mix[1].custom.is_some() && fill(&s).mix[0].custom.is_none());
+    assert!(s.execute(SET, json!({"customFrom": own, "piece": 9})).is_err());
+    for bad in [json!({"mix": 3}), json!({"mix": [{"shape": "blob"}]}), json!({"order": "none"}), json!({"rowShift": "x"})] {
+        assert!(s.execute(SET, bad).is_err());
+    }
+    s.execute(SET, json!({"mix": [], "rowShift": null})).unwrap();
+    assert!(fill(&s).mix.is_empty() && fill(&s).row_shift.is_none());
+    s.undo();
+    assert_eq!(fill(&s).mix.len(), 2);
+}

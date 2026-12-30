@@ -27,9 +27,32 @@ pub const MINE: &str = "My Presets";
 const MAP_SIDE: u32 = 160;
 
 /// Settings the commands accept as they are named in [`PatternFill`].
-const KEYS: [&str; 20] = [
-    "layout", "tiling", "shape", "size", "stretch", "sides", "inner", "corners", "corner", "spacing", "margin", "angle", "spin", "follow", "offset", "edge",
-    "seed", "cutout", "coverage", "controls",
+const KEYS: [&str; 25] = [
+    "layout",
+    "tiling",
+    "shape",
+    "size",
+    "stretch",
+    "sides",
+    "inner",
+    "corners",
+    "corner",
+    "spacing",
+    "margin",
+    "angle",
+    "spin",
+    "follow",
+    "offset",
+    "edge",
+    "seed",
+    "cutout",
+    "coverage",
+    "controls",
+    "mix",
+    "order",
+    "rowShift",
+    "rowStep",
+    "columnShift",
 ];
 /// Setting one of these by hand turns the automatic sizing off.
 const BY_HAND: [&str; 3] = ["size", "spacing", "margin"];
@@ -238,7 +261,7 @@ fn suit_layout(f: &mut PatternFill, was: &PatternFill, p: &Value) {
         f.edge = if f.is_cells() { PatternEdge::Cut } else { PatternEdge::Skip };
     }
     // Circles don't show which way a flow runs.
-    if f.layout == PatternLayout::Flow && was.layout != PatternLayout::Flow && f.shape == PatternShape::Circle && p.get("shape").is_none() {
+    if f.layout == PatternLayout::Flow && was.layout != PatternLayout::Flow && f.shape == PatternShape::Circle && f.mix.is_empty() && p.get("shape").is_none() {
         (f.shape, f.stretch) = (PatternShape::Slot, 4.0);
     }
 }
@@ -266,11 +289,23 @@ pub fn change(s: &Session, cmd: &str, f: &mut PatternFill, p: &Value) -> Result<
         let parsed = serde_json::from_value::<PatternFill>(v);
         (f.area, f.map) = (area.clone(), map.clone());
         *f = PatternFill { area, map, ..parsed.map_err(|e| bad(cmd, e.to_string()))? };
+        if given.contains_key("mix") {
+            let list = std::mem::take(&mut f.mix);
+            f.set_pieces(list);
+        } else if f.mix.len() > 1 && ["shape", "stretch", "sides", "inner"].iter().any(|k| given.contains_key(*k)) {
+            // The pattern's own shape is the first of the mix.
+            let mut list = f.pieces();
+            let own = PatternFill { mix: Vec::new(), ..f.clone() }.pieces().remove(0);
+            list[0] = photocraft_doc::pattern_fill::PatternPiece { size: list[0].size, spin: list[0].spin, ..own };
+            f.set_pieces(list);
+        }
         suit_layout(f, &was, p);
         if BY_HAND.iter().any(|k| given.contains_key(*k)) {
             f.auto = false;
         }
-        resize = given.keys().any(|k| !matches!(k.as_str(), "seed" | "cutout" | "controls" | "follow" | "corners" | "corner"));
+        resize = given.keys().any(|k| {
+            !matches!(k.as_str(), "seed" | "cutout" | "controls" | "follow" | "corners" | "corner" | "order" | "rowShift" | "rowStep" | "columnShift")
+        });
     }
     if let Some(v) = p.get("customFrom") {
         let path = match v {
@@ -281,8 +316,12 @@ pub fn change(s: &Session, cmd: &str, f: &mut PatternFill, p: &Value) -> Result<
             },
             _ => return Err(bad(cmd, "`customFrom` is a path name or a shape layer's id")),
         };
-        f.custom = Some(pattern::unit_path(&plain(&path, doc.bounds())).ok_or_else(|| bad(cmd, "that path is empty or has too many points to repeat"))?);
-        f.shape = PatternShape::Custom;
+        let own = pattern::unit_path(&plain(&path, doc.bounds())).ok_or_else(|| bad(cmd, "that path is empty or has too many points to repeat"))?;
+        let mut list = f.pieces();
+        let i = p.get("piece").map_or(Some(0), Value::as_u64).and_then(|i| usize::try_from(i).ok());
+        let piece = i.and_then(|i| list.get_mut(i)).ok_or_else(|| bad(cmd, "`piece` is the shape's place in the mix, from 0"))?;
+        (piece.custom, piece.shape) = (Some(own), PatternShape::Custom);
+        f.set_pieces(list);
         resize = true;
     }
     if let Some(v) = p.get("map") {
@@ -362,7 +401,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 fn info(s: &Session, id: LayerId) -> Result<Value> {
     let l = s.active().ok_or(EngineError::NoDocument)?.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
     let f = of(l).ok_or_else(|| EngineError::Other(format!("“{}” is not a pattern fill", l.name)))?;
-    let light = PatternFill { area: Path::default(), map: None, custom: None, ..f.clone() };
+    let mut light = PatternFill { area: Path::default(), map: None, custom: None, ..f.clone() };
+    light.mix.iter_mut().for_each(|p| p.custom = None);
     let mut v = serde_json::to_value(&light).map_err(|e| EngineError::Other(e.to_string()))?;
     let built = pattern::build(f);
     if let Some(o) = v.as_object_mut() {
@@ -426,7 +466,7 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
-    let settings = r##""preset":name?,"layout":"grid|hex|diamond|rings|spiral|sunflower|outline|random|flow|voronoi|tiling"?,"tiling":"honeycomb|triangles|bricks|herringbone|basket|cubes|kagome|octagons|chevrons|crosses|panels|circuit|glitch|hazard"?,"shape":"circle|slot|rectangle|polygon|star|custom"?,"customFrom":path name|"work"|shape layer id?,"stretch":1..40?,"sides":3..24?,"inner":0..1?,"corners":"sharp|round|bevel"?,"corner":0..1?,"angle":deg?,"spin":deg?,"follow":bool?,"offset":[x,y]?,"edge":"skip|cut|shrink"?,"seed":n?,"cutout":bool?,"coverage":0..1?,"size":px?,"spacing":[along,between]?,"margin":px? (these three turn automatic sizing off),"fit":true? (turns it back on),"controls":[{"kind":"point|line","a":[x,y],"b":[x,y],"range":px,"size":times,"rotate":deg,"shape":…,"morph":0..1}]?,"map":{"layer":id}|{"invert":bool,"contrast":n}|null?"##;
+    let settings = r##""preset":name?,"layout":"grid|hex|diamond|rings|spiral|sunflower|outline|random|flow|voronoi|tiling"?,"tiling":"honeycomb|triangles|bricks|herringbone|basket|cubes|kagome|octagons|chevrons|crosses|panels|circuit|glitch|hazard"?,"shape":"circle|slot|rectangle|polygon|star|custom"?,"customFrom":path name|"work"|shape layer id?,"piece":n? (which shape of the mix takes it),"mix":[{"shape":…,"size":times (0 = gap),"stretch":…,"sides":…,"inner":…,"spin":deg}]? (up to 8 shapes in turn; [] = one shape),"order":"alternate|rows|columns|random"?,"rowShift":-1..1|null?,"rowStep":bool?,"columnShift":-1..1?,"stretch":1..40?,"sides":3..24?,"inner":0..1?,"corners":"sharp|round|bevel"?,"corner":0..1?,"angle":deg?,"spin":deg?,"follow":bool?,"offset":[x,y]?,"edge":"skip|cut|shrink"?,"seed":n?,"cutout":bool?,"coverage":0..1?,"size":px?,"spacing":[along,between]?,"margin":px? (these three turn automatic sizing off),"fit":true? (turns it back on),"controls":[{"kind":"point|line","a":[x,y],"b":[x,y],"range":px,"size":times,"rotate":deg,"shape":…,"morph":0..1}]?,"map":{"layer":id}|{"invert":bool,"contrast":n}|null?"##;
     let query = |id, label, params, enabled, run| CommandSpec { id, label, menu: &[], shortcut: None, params, enabled, run, journal: false };
     vec![
         CommandSpec {

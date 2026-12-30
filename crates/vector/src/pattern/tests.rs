@@ -1,4 +1,4 @@
-use photocraft_doc::pattern_fill::{ControlKind, PatternPreset, Tiling};
+use photocraft_doc::pattern_fill::{ControlKind, PatternPiece, PatternPreset, Tiling};
 
 use super::*;
 use crate::pattern_presets as presets;
@@ -163,7 +163,7 @@ fn presets_rescale_to_the_area() {
             let mut s = PatternFill { area: rect_area(0.0, 0.0, 120.0 * k, 90.0 * k), ..Default::default() };
             presets::apply(p, &mut s);
             let c = coverage(&s);
-            assert!((c - s.coverage).abs() < 0.13 || !s.controls.is_empty(), "{}: {c:.2} for {}", p.name, s.coverage);
+            assert!((c - s.coverage).abs() < 0.13 || !s.controls.is_empty() || p.group == "Mixed", "{}: {c:.2} for {}", p.name, s.coverage);
             counts.push(build(&s).count);
         }
         assert!(counts[0] >= 8 && counts[0].abs_diff(counts[1]) <= counts[0] / 20 + 1, "{}: {counts:?}", p.name);
@@ -253,4 +253,78 @@ fn a_drawn_path_gets_its_corners_rounded() {
     let spec = PatternFill { shape: PatternShape::Custom, custom: Some(Path::new(vec![l])), ..Default::default() };
     let knots = |c| unit_shape(PatternShape::Custom, &PatternFill { corners: c, ..spec.clone() })[0].knots.len();
     assert!(knots(CornerKind::Round) > knots(CornerKind::Sharp));
+}
+
+fn piece(shape: PatternShape, size: f64) -> PatternPiece {
+    PatternPiece { shape, size, ..Default::default() }
+}
+
+/// How many shapes of each knot count were drawn: circles have 4, triangles 3.
+fn drawn(s: &PatternFill) -> std::collections::BTreeMap<usize, usize> {
+    let mut m = std::collections::BTreeMap::new();
+    for p in path(s).subpaths {
+        *m.entry(p.knots.len()).or_default() += 1;
+    }
+    m
+}
+
+#[test]
+fn a_mix_takes_turns_in_its_order() {
+    let mut s = on(rect_area(0.0, 0.0, 900.0, 600.0), PatternLayout::Grid);
+    let tri = PatternPiece { sides: 3, ..piece(PatternShape::Polygon, 0.5) };
+    s.set_pieces(vec![piece(PatternShape::Circle, 1.0), tri]);
+    fit(&mut s);
+    for order in photocraft_doc::pattern_fill::PatternOrder::ALL {
+        s.order = *order;
+        let d = drawn(&s);
+        let (a, b) = (d[&4] as f64, d[&3] as f64);
+        assert!((0.6..1.7).contains(&(a / b)), "{order:?}: {a} and {b}");
+    }
+    // Row by row: every shape at one height is the same kind.
+    s.order = photocraft_doc::pattern_fill::PatternOrder::Rows;
+    let mut rows = std::collections::HashMap::new();
+    for p in path(&s).subpaths {
+        let b = crate::pattern::bounds(p.knots.iter().map(|k| (k.anchor.x, k.anchor.y))).unwrap();
+        let row = (b.3 / s.spacing[1]).round() as i64;
+        assert_eq!(*rows.entry(row).or_insert(p.knots.len()), p.knots.len());
+    }
+    // A gap draws nothing in its place.
+    let all = build(&s).count;
+    s.mix[1].size = 0.0;
+    assert!(build(&s).count < all * 2 / 3 && drawn(&s).len() == 1);
+    s.mix[0].size = 0.0;
+    fit(&mut s);
+    assert_eq!(build(&s).count, 0);
+}
+
+#[test]
+fn rows_and_columns_move_and_still_cover_the_area() {
+    let mut s = on(rect_area(0.0, 0.0, 900.0, 600.0), PatternLayout::Grid);
+    s.edge = PatternEdge::Cut;
+    let plain = path(&s);
+    s.row_shift = Some(0.0);
+    assert_eq!(path(&s), plain, "no offset is the grid's own");
+    let full = coverage(&s);
+    for (shift, step, column) in [(0.5, false, 0.0), (0.25, true, 0.0), (1.0, false, 0.0), (-0.4, true, 0.5), (0.0, false, 1.0)] {
+        (s.row_shift, s.row_step, s.column_shift) = (Some(shift), step, column);
+        assert!((coverage(&s) - full).abs() < 0.04, "{shift} {step} {column}: {:.2} for {full:.2}", coverage(&s));
+    }
+    // A hex layout is a grid with every other row half a step along.
+    let mut hex = PatternFill { layout: PatternLayout::Hex, row_shift: None, row_step: false, column_shift: 0.0, ..s.clone() };
+    let a = path(&hex);
+    (hex.layout, hex.row_shift) = (PatternLayout::Grid, Some(0.5));
+    assert_eq!(path(&hex), a);
+}
+
+#[test]
+fn mixes_never_overlap_and_stay_inside() {
+    for p in presets::builtin().iter().filter(|p| p.group == "Mixed") {
+        for (w, h) in [(300.0, 300.0), (1200.0, 500.0)] {
+            let mut s = PatternFill { area: rect_area(0.0, 0.0, w, h), ..Default::default() };
+            presets::apply(p, &mut s);
+            let (b, c) = (build(&s), coverage(&s));
+            assert!(b.count > 12 && (0.1..0.65).contains(&c), "{} {w}: {} covering {c:.2}", p.name, b.count);
+            assert!(spill(&s) < 0.05, "{} crosses the margin", p.name);
+        }
+    }
 }

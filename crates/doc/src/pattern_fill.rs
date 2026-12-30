@@ -25,6 +25,8 @@ macro_rules! choices {
     };
 }
 
+pub(crate) use choices;
+
 choices! {
     /// Where the shapes go.
     PatternLayout {
@@ -78,6 +80,41 @@ choices! {
         Star = "star", "Star";
         /// [`PatternFill::custom`].
         Custom = "custom", "My Path";
+    }
+}
+
+choices! {
+    /// How the shapes of a mix take turns.
+    PatternOrder {
+        /// Along each row, one on in the next.
+        #[default]
+        Alternate = "alternate", "Alternate";
+        Rows = "rows", "Row by Row";
+        Columns = "columns", "Columns";
+        Random = "random", "Random";
+    }
+}
+
+/// Most shapes in a mix.
+pub const MAX_PIECES: usize = 8;
+
+/// One of several shapes in a pattern ([`PatternFill::mix`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PatternPiece {
+    pub shape: PatternShape,
+    /// Times the pattern's size; 0 leaves the place empty.
+    pub size: f64,
+    pub stretch: f64,
+    pub sides: u32,
+    pub inner: f64,
+    pub spin: f64,
+    pub custom: Option<Path>,
+}
+
+impl Default for PatternPiece {
+    fn default() -> Self {
+        PatternPiece { shape: PatternShape::Circle, size: 1.0, stretch: 3.0, sides: 6, inner: 0.5, spin: 0.0, custom: None }
     }
 }
 
@@ -159,6 +196,15 @@ pub struct PatternFill {
     pub layout: PatternLayout,
     pub tiling: Tiling,
     pub shape: PatternShape,
+    /// Several shapes that take turns, in this order; empty for the one shape of the other settings.
+    pub mix: Vec<PatternPiece>,
+    pub order: PatternOrder,
+    /// How far a row is moved along, times the spacing (grid, hex, rings); `None` is the layout's own.
+    pub row_shift: Option<f64>,
+    /// Each row goes that much further than the last, instead of every other row moving.
+    pub row_step: bool,
+    /// Every other column is moved by this, times the row spacing (grid, hex).
+    pub column_shift: f64,
     /// The repeated path for [`PatternShape::Custom`], centred on 0,0 with its longer side 1.
     pub custom: Option<Path>,
     /// Across (a slot's and rectangle's narrow side). For cells: the pitch less the wall.
@@ -202,6 +248,11 @@ impl Default for PatternFill {
             layout: PatternLayout::Hex,
             tiling: Tiling::Honeycomb,
             shape: PatternShape::Circle,
+            mix: Vec::new(),
+            order: PatternOrder::Alternate,
+            row_shift: None,
+            row_step: false,
+            column_shift: 0.0,
             custom: None,
             size: 10.0,
             stretch: 3.0,
@@ -230,6 +281,46 @@ impl PatternFill {
     /// The layout makes its own cells instead of repeating `shape`.
     pub fn is_cells(&self) -> bool {
         matches!(self.layout, PatternLayout::Voronoi | PatternLayout::Tiling)
+    }
+
+    /// The shapes in their order; a pattern of one shape gives that one.
+    pub fn pieces(&self) -> Vec<PatternPiece> {
+        if !self.mix.is_empty() {
+            return self.mix.clone();
+        }
+        vec![self.base()]
+    }
+
+    fn base(&self) -> PatternPiece {
+        let (shape, stretch, sides, inner, spin) = (self.shape, self.stretch, self.sides, self.inner, self.spin);
+        PatternPiece { shape, size: 1.0, stretch, sides, inner, spin, custom: self.custom.clone() }
+    }
+
+    /// Sets the shapes; one alone goes back to being the pattern's own.
+    pub fn set_pieces(&mut self, mut list: Vec<PatternPiece>) {
+        list.truncate(MAX_PIECES);
+        let Some(first) = list.first().cloned() else { return self.mix.clear() };
+        *self = self.with_shape(&first);
+        if list.len() > 1 {
+            // Each piece carries its own turn.
+            (self.spin, self.mix) = (0.0, list);
+        } else if first.size > 0.0 {
+            self.size *= first.size;
+        }
+    }
+
+    /// The pattern with this as its only shape, at the pattern's own size.
+    pub fn with_shape(&self, p: &PatternPiece) -> PatternFill {
+        PatternFill {
+            shape: p.shape,
+            stretch: p.stretch,
+            sides: p.sides,
+            inner: p.inner,
+            spin: p.spin,
+            custom: p.custom.clone(),
+            mix: Vec::new(),
+            ..self.clone()
+        }
     }
 
     /// Every length times `k`.
@@ -322,6 +413,24 @@ mod tests {
             assert_eq!(serde_json::to_value(s).unwrap(), s.key());
         }
         assert_eq!(PatternEdge::parse("Cut Off"), Some(PatternEdge::Cut));
+        for o in PatternOrder::ALL {
+            assert_eq!(serde_json::to_value(o).unwrap(), o.key());
+        }
+    }
+
+    #[test]
+    fn one_shape_and_several_turn_into_each_other() {
+        let star = PatternPiece { shape: PatternShape::Star, size: 0.5, spin: 20.0, ..Default::default() };
+        let mut p = PatternFill { spin: 10.0, ..Default::default() };
+        let mut list = p.pieces();
+        assert_eq!((list.len(), list[0].spin), (1, 10.0));
+        list.push(star.clone());
+        p.set_pieces(list.clone());
+        assert_eq!((p.pieces(), p.spin), (list, 0.0));
+        p.set_pieces(vec![star]);
+        assert_eq!((p.shape, p.size, p.spin, p.mix.len()), (PatternShape::Star, 5.0, 20.0, 0));
+        p.set_pieces(vec![PatternPiece::default(); 40]);
+        assert_eq!(p.mix.len(), MAX_PIECES);
     }
 
     #[test]

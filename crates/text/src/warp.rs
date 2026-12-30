@@ -9,6 +9,9 @@
 use photocraft_doc::text::TextWarp;
 use photocraft_geom::warp::{StyleWarp, WarpStyle};
 
+use crate::form::Form;
+use crate::layout::{PlacedGlyph, TextLayout};
+
 /// Warp styles in Photoshop's menu order: (PSD `warpStyle` value, short id used by commands).
 pub const STYLES: [(&str, &str); 15] = [
     ("warpArc", "arc"),
@@ -37,10 +40,13 @@ pub fn psd_style(id: &str) -> Option<&'static str> {
     STYLES.iter().find(|(psd, short)| psd.to_ascii_lowercase() == l || short.to_ascii_lowercase() == l).map(|(psd, _)| *psd)
 }
 
-/// A warp prepared for one layout: the shared style math of
-/// [`photocraft_geom::warp::StyleWarp`] (also used by Edit › Transform › Warp) over the text box.
-#[derive(Clone, Copy, Debug)]
-pub struct Warp(StyleWarp);
+/// The bends of one layout: the shared style math of [`photocraft_geom::warp::StyleWarp`] (also used
+/// by Edit › Transform › Warp) over the text box, then the text's [`crate::form`].
+#[derive(Clone, Debug)]
+pub struct Warp {
+    style: Option<StyleWarp>,
+    form: Option<std::sync::Arc<Form>>,
+}
 
 impl Warp {
     /// Prepares `w` for text whose bounds are `[x0, y0, x1, y1]` (text space). `None` for
@@ -48,17 +54,38 @@ impl Warp {
     pub fn new(w: &TextWarp, bounds: [f32; 4]) -> Option<Warp> {
         let style = WarpStyle::parse(&w.style).filter(|s| s.is_preset() && s.psd_name() == w.style)?;
         StyleWarp::new(style, f64::from(w.value), f64::from(w.horizontal_distortion), f64::from(w.vertical_distortion), !w.horizontal, bounds.map(f64::from))
-            .map(Warp)
+            .map(|s| Warp { style: Some(s), form: None })
+    }
+
+    /// `warp`, then `form`.
+    pub fn with_form(warp: Option<Warp>, form: Form) -> Warp {
+        Warp { style: warp.and_then(|w| w.style), form: Some(std::sync::Arc::new(form)) }
+    }
+
+    pub fn form(&self) -> Option<&Form> {
+        self.form.as_deref()
     }
 
     /// Longest segment (text-space px) worth sending through [`Warp::apply`] unsplit.
     pub fn max_segment(&self) -> f64 {
-        self.0.max_segment()
+        let s = self.style.as_ref().map_or(f64::MAX, StyleWarp::max_segment);
+        s.min(self.form.as_ref().map_or(f64::MAX, |f| f.max_segment()))
+    }
+
+    /// The middle of the glyph's letter, when letters are placed as a whole.
+    pub fn letter(&self, layout: &TextLayout, g: &PlacedGlyph) -> Option<f64> {
+        self.form.as_ref().and_then(|f| f.letter(layout, g))
     }
 
     /// Maps a text-space point.
     pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
-        self.0.apply(x, y)
+        self.apply_in(None, x, y)
+    }
+
+    /// Maps a point of the letter whose middle is `letter` ([`Warp::letter`]).
+    pub fn apply_in(&self, letter: Option<f64>, x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = self.style.as_ref().map_or((x, y), |s| s.apply(x, y));
+        self.form.as_ref().map_or((x, y), |f| f.apply(letter, x, y))
     }
 }
 

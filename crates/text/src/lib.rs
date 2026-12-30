@@ -19,6 +19,7 @@ pub mod cjk;
 pub mod craft_fonts;
 pub mod engine_data;
 pub mod fonts;
+pub mod form;
 pub mod glyphs;
 pub mod layout;
 pub mod optical;
@@ -122,7 +123,7 @@ impl TextEngine {
     /// Lays out and rasterizes a text layer into document space.
     pub fn render(&mut self, layer: &TextLayer, dpi: f32, format: PixelFormat) -> (TextLayout, Rendered) {
         let l = self.layout(layer, dpi);
-        let warp = render::layout_warp(&l, layer.warp.as_ref());
+        let warp = render::layout_form(&l, layer);
         let r = render::rasterize_warped(&l, &layer.transform, format, layer.antialias, warp.as_ref());
         (l, r)
     }

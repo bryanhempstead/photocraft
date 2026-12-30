@@ -18,6 +18,7 @@ pub mod pattern;
 pub mod pattern_fill;
 pub mod slices;
 pub mod text;
+pub mod text_form;
 pub mod text_styles;
 pub mod variables;
 pub mod vector;
@@ -271,6 +272,8 @@ pub struct TextLayer {
     pub antialias: text::AntiAlias,
     /// Warp Text settings (applied to the glyph outlines when rendering).
     pub warp: Option<text::TextWarp>,
+    /// Path, shape or puffed places the text takes on top of the warp.
+    pub form: Option<text_form::TextForm>,
 }
 
 impl Default for TextLayer {
@@ -289,6 +292,7 @@ impl Default for TextLayer {
             orientation: text::Orientation::Horizontal,
             antialias: text::AntiAlias::Smooth,
             warp: None,
+            form: None,
         }
     }
 }

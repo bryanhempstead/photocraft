@@ -65,6 +65,16 @@ pub fn sane(spec: &PatternFill) -> PatternFill {
     s.spin = finite(s.spin, -1e5, 1e5, 0.0);
     s.offset = s.offset.map(|v| finite(v, -FAR, FAR, 0.0));
     s.coverage = finite(s.coverage, 0.02, 0.95, 0.4);
+    s.row_shift = s.row_shift.map(|v| finite(v, -1.0, 1.0, 0.0));
+    s.column_shift = finite(s.column_shift, -1.0, 1.0, 0.0);
+    s.mix.truncate(photocraft_doc::pattern_fill::MAX_PIECES);
+    for p in &mut s.mix {
+        p.size = finite(p.size, 0.0, 4.0, 1.0);
+        p.stretch = finite(p.stretch, 1.0, 40.0, 3.0);
+        p.sides = p.sides.clamp(3, 24);
+        p.inner = finite(p.inner, 0.05, 1.0, 0.5);
+        p.spin = finite(p.spin, -1e5, 1e5, 0.0);
+    }
     s.controls.truncate(32);
     for c in &mut s.controls {
         c.a = c.a.map(|v| finite(v, -FAR, FAR, 0.0));
@@ -203,6 +213,36 @@ fn unit_shape(shape: PatternShape, s: &PatternFill) -> Vec<Subpath> {
         (None, Some(c)) if shape == PatternShape::Custom && !c.is_empty() => c.subpaths.iter().map(|p| soften_path(p, s.corners, s.corner)).collect(),
         _ => vec![circle((0.0, 0.0), 0.5)],
     }
+}
+
+/// Every shape of the pattern: settings that draw it, its size (times the pattern's) and its outline
+/// one unit across.
+fn kinds(s: &PatternFill) -> Vec<(PatternFill, f64, Vec<Subpath>)> {
+    let light = PatternFill { area: Path::default(), map: None, controls: Vec::new(), mix: Vec::new(), ..s.clone() };
+    s.pieces()
+        .iter()
+        .map(|p| {
+            // A turn of the whole pattern comes on top of each piece's own.
+            let spin = if s.mix.is_empty() { s.spin } else { s.spin + p.spin };
+            let one = PatternFill { spin, ..light.with_shape(p) };
+            let unit = unit_shape(one.shape, &one);
+            (one, p.size, unit)
+        })
+        .collect()
+}
+
+/// Width and height the largest shape takes, for a pattern of size 1.
+pub(crate) fn unit_extent(s: &PatternFill) -> Option<[f64; 2]> {
+    let mixed = !s.mix.is_empty();
+    kinds(s)
+        .iter()
+        .filter_map(|(one, k, unit)| {
+            let b = bounds(points(unit, 0.002).into_iter().map(|p| turn(p, one.spin)))?;
+            // Next to other shapes, one that leans to a side needs that room on both.
+            let (w, h) = if mixed { (2.0 * b.2.max(-b.0), 2.0 * b.3.max(-b.1)) } else { (b.2 - b.0, b.3 - b.1) };
+            Some([w * k, h * k])
+        })
+        .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])
 }
 
 fn points(subs: &[Subpath], tol: f64) -> Vec<P> {
@@ -390,18 +430,21 @@ fn build_in(s: &PatternFill, area: &Area) -> Built {
             })
             .collect()
     } else {
-        let base = unit_shape(s.shape, s);
+        let kinds = kinds(s);
         layouts::spots(s, area)
             .into_iter()
             .filter_map(|spot| {
-                let c = change_at(s, spot.at);
-                if c.size < VANISH || s.size <= 0.0 {
+                let (one, k, base) = kinds.get(spot.kind)?;
+                let mut c = change_at(s, spot.at);
+                // Vanishing is about what the handles took away, not about a piece that is small.
+                if c.size < VANISH || s.size * k <= 0.0 {
                     return None;
                 }
-                let deg = s.spin + c.rotate + if s.follow { spot.turn } else { 0.0 };
+                c.size *= k;
+                let deg = one.spin + c.rotate + if s.follow { spot.turn } else { 0.0 };
                 let subs = match c.morph {
-                    Some((to, t)) => placed(&morphed(s.shape, to, t, s), spot.at, s.size * c.size, deg),
-                    None => placed(&base, spot.at, s.size * c.size, deg),
+                    Some((to, t)) => placed(&morphed(one.shape, to, t, one), spot.at, s.size * c.size, deg),
+                    None => placed(base, spot.at, s.size * c.size, deg),
                 };
                 Some(Item { subs, centre: spot.at })
             })
@@ -479,8 +522,7 @@ pub fn fit(spec: &mut PatternFill) {
     let mut s = PatternFill { controls: Vec::new(), map: None, cutout: false, ..sane(spec) };
     let pitch = auto_pitch(&area, spec.map.is_some());
     s.margin = 0.3 * pitch;
-    let unit: Vec<P> = points(&unit_shape(s.shape, &s), 0.002).into_iter().map(|p| turn(p, s.spin)).collect();
-    let (bx, by) = bounds(unit).map_or((1.0, 1.0), |b| ((b.2 - b.0).max(0.05), (b.3 - b.1).max(0.05)));
+    let (bx, by) = unit_extent(&s).map_or((1.0, 1.0), |b| (b[0].max(0.05), b[1].max(0.05)));
     let mut size = pitch * s.coverage.sqrt() / if s.is_cells() { 1.0 } else { (bx * by * 0.8).sqrt() };
     let mut best: Option<(f64, PatternFill)> = None;
     // Cells: the wall that gives the coverage lies between these.

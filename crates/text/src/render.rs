@@ -29,6 +29,8 @@ pub struct Rendered {
 struct WarpSink<'a, S: LineSink> {
     inner: &'a mut S,
     warp: &'a Warp,
+    /// [`Warp::letter`] of the glyph being drawn.
+    letter: Option<f64>,
     post: Xform,
 }
 
@@ -37,7 +39,7 @@ impl<S: LineSink> LineSink for WarpSink<'_, S> {
         let len = ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2)).sqrt();
         let n = ((len / self.warp.max_segment()).ceil() as usize).clamp(1, 256);
         let map = |t: f64| {
-            let (x, y) = self.warp.apply(p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
+            let (x, y) = self.warp.apply_in(self.letter, p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
             self.post.apply(x, y)
         };
         let mut a = map(0.0);
@@ -69,6 +71,7 @@ fn draw(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, only_c
         let glyph = glyph_xform(layout, g, face.skew_deg);
         let bold = st.faux_bold || face.embolden;
         let r = (face.size_px * FAUX_BOLD_RADIUS) as f64;
+        let letter = warp.and_then(|w| w.letter(layout, g));
         let offsets: &[(f64, f64)] =
             if bold { &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.7, 0.7), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7)] } else { &[(0.0, 0.0)] };
         for &(ox, oy) in offsets {
@@ -76,7 +79,7 @@ fn draw(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, only_c
             let settings = DrawSettings::unhinted(Size::new(face.size_px), LocationRef::new(&coords));
             match warp {
                 Some(w) => {
-                    let mut ws = WarpSink { inner: &mut *sink, warp: w, post: *transform };
+                    let mut ws = WarpSink { inner: &mut *sink, warp: w, letter, post: *transform };
                     let mut pen = Pen::new(&mut ws, local);
                     if outline.draw(settings, &mut pen).is_ok() {
                         skrifa::outline::OutlinePen::close(&mut pen);
@@ -98,7 +101,7 @@ fn draw(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, only_c
         }
         match warp {
             Some(w) => {
-                let mut ws = WarpSink { inner: &mut *sink, warp: w, post: *transform };
+                let mut ws = WarpSink { inner: &mut *sink, warp: w, letter: None, post: *transform };
                 rect_to(&mut ws, &Xform::IDENTITY, d.x0 as f64, d.y0 as f64, d.x1 as f64, d.y1 as f64);
             }
             None => rect_to(sink, transform, d.x0 as f64, d.y0 as f64, d.x1 as f64, d.y1 as f64),
@@ -128,6 +131,22 @@ fn glyph_xform(layout: &TextLayout, g: &PlacedGlyph, face_skew_deg: f32) -> Xfor
 /// The warp to apply to `layout` (None when `warp` is absent, `warpNone` or flat).
 pub fn layout_warp(layout: &TextLayout, warp: Option<&photocraft_doc::text::TextWarp>) -> Option<Warp> {
     Warp::new(warp?, layout.bounds()?)
+}
+
+/// The text's warp and form together (None when it is drawn as laid out).
+pub fn layout_form(layout: &TextLayout, t: &photocraft_doc::TextLayer) -> Option<Warp> {
+    let warp = t.warp.as_ref();
+    match t.form.as_ref().and_then(|f| crate::form::Form::new(layout, warp, f)) {
+        Some(f) => Some(Warp::with_form(layout_warp(layout, warp), f)),
+        None => layout_warp(layout, warp),
+    }
+}
+
+/// Exact bounds of the drawn text in text space.
+pub fn text_bounds(layout: &TextLayout, warp: Option<&Warp>) -> Option<[f64; 4]> {
+    let mut b = Bounds::default();
+    draw(layout, &Xform::IDENTITY, &mut b, None, warp);
+    b.rect
 }
 
 /// Colour components in `format`'s model (without alpha).
@@ -246,6 +265,9 @@ struct Recorder<'a> {
     glyph: Xform,
     post: Xform,
     warp: Option<&'a Warp>,
+    letter: Option<f64>,
+    /// Where the pen is, in font units.
+    pen: (f32, f32),
     out: Vec<PathEl>,
 }
 
@@ -253,7 +275,7 @@ impl Recorder<'_> {
     fn map(&self, x: f32, y: f32) -> [f64; 2] {
         let (tx, ty) = self.glyph.apply(f64::from(x), f64::from(y));
         let (tx, ty) = match self.warp {
-            Some(w) => w.apply(tx, ty),
+            Some(w) => w.apply_in(self.letter, tx, ty),
             None => (tx, ty),
         };
         let (dx, dy) = self.post.apply(tx, ty);
@@ -264,18 +286,29 @@ impl Recorder<'_> {
 impl skrifa::outline::OutlinePen for Recorder<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         let p = self.map(x, y);
+        self.pen = (x, y);
         self.out.push(PathEl::MoveTo(p));
     }
     fn line_to(&mut self, x: f32, y: f32) {
-        let p = self.map(x, y);
-        self.out.push(PathEl::LineTo(p));
+        // A straight side bends, unless its letter only turns.
+        let from = self.pen;
+        let bends = self.warp.is_some_and(|w| self.letter.is_none() || w.form().is_none());
+        let n = if bends { 12 } else { 1 };
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let p = self.map(from.0 + (x - from.0) * t, from.1 + (y - from.1) * t);
+            self.out.push(PathEl::LineTo(p));
+        }
+        self.pen = (x, y);
     }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
         let (c, p) = (self.map(cx0, cy0), self.map(x, y));
+        self.pen = (x, y);
         self.out.push(PathEl::QuadTo(c, p));
     }
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
         let (a, b, p) = (self.map(cx0, cy0), self.map(cx1, cy1), self.map(x, y));
+        self.pen = (x, y);
         self.out.push(PathEl::CurveTo(a, b, p));
     }
     fn close(&mut self) {
@@ -300,7 +333,7 @@ pub fn outlines(layout: &TextLayout, transform: &Affine, warp: Option<&Warp>) ->
         };
         let coords: Vec<NormalizedCoord> = face.coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
         let glyph = glyph_xform(layout, g, face.skew_deg);
-        let mut rec = Recorder { glyph, post: Xform(transform.m), warp, out: Vec::new() };
+        let mut rec = Recorder { glyph, post: Xform(transform.m), warp, letter: warp.and_then(|w| w.letter(layout, g)), pen: (0.0, 0.0), out: Vec::new() };
         let settings = DrawSettings::unhinted(Size::new(face.size_px), LocationRef::new(&coords));
         if outline.draw(settings, &mut rec).is_ok() && !rec.out.is_empty() {
             glyphs.push(rec.out);

@@ -87,7 +87,7 @@ fn type_layer_sections_share_one_header_style_and_actions_fit() {
     select(&mut h, ty);
     let hs = headers(&h);
     let names: Vec<&str> = hs.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["Transform", "Align and Distribute", "Character", "Paragraph", "Type Options", "Quick Actions"]);
+    assert_eq!(names, ["Transform", "Align and Distribute", "Character", "Paragraph", "Type Options", "Text Shape", "Quick Actions"]);
     let first = hs[0].1;
     for (n, r) in &hs {
         assert!((r.left() - first.left()).abs() < 0.5 && (r.width() - first.width()).abs() < 0.5, "{n}: {r:?} vs {first:?}");

@@ -81,7 +81,7 @@ fn a_slider_drag_is_one_step_and_fit_goes_back() {
     // Room for the size rows without scrolling.
     press(&mut h, "Presets");
     press(&mut h, "Layout");
-    press(&mut h, "Shape");
+    press(&mut h, "Shapes");
     let auto = spec(&h);
     assert!(auto.auto);
     let before = steps(&h);
@@ -103,7 +103,7 @@ fn a_slider_drag_is_one_step_and_fit_goes_back() {
 fn handles_are_added_dragged_on_the_canvas_and_removed() {
     let mut h = harness();
     press(&mut h, "Dots");
-    for s in ["Presets", "Layout", "Shape", "Size", "Corners"] {
+    for s in ["Presets", "Layout", "Shapes", "Size", "Corners"] {
         press(&mut h, s);
     }
     press(&mut h, "Add Point");
@@ -186,7 +186,7 @@ fn a_photo_sizes_the_shapes_and_can_be_turned_around() {
     pgm.extend((0..15).flat_map(|_| (0..20).map(|x| x * 13)));
     h.state_mut().services.pick_open = Some(Box::new(move || Some(("/photos/me.pgm".into(), Ok(pgm.clone())))));
     press(&mut h, "Dots");
-    for s in ["Presets", "Layout", "Shape", "Size", "Corners"] {
+    for s in ["Presets", "Layout", "Shapes", "Size", "Corners"] {
         press(&mut h, s);
     }
     press(&mut h, "Open a Photo…");
@@ -231,4 +231,30 @@ fn double_clicking_the_layer_thumbnail_reopens_it() {
     }
     h.run_steps(2);
     assert!(h.state().pattern_panel.open, "{row:?}");
+}
+
+#[test]
+fn shapes_are_added_dragged_into_order_and_removed() {
+    let mut h = harness();
+    press(&mut h, "Dots");
+    press(&mut h, "Presets");
+    press(&mut h, "Layout");
+    press(&mut h, "Add Shape");
+    press(&mut h, "Add Shape");
+    let kinds = |h: &App| spec(h).pieces().iter().map(|p| p.shape).collect::<Vec<_>>();
+    assert_eq!(kinds(&h), [PatternShape::Circle, PatternShape::Star, PatternShape::Rectangle]);
+    let before = steps(&h);
+    let (from, to) = (h.get_by_label("3 Rectangle").rect().center(), h.get_by_label("1 Circle").rect().center());
+    drag(&mut h, from, to);
+    assert_eq!(kinds(&h), [PatternShape::Rectangle, PatternShape::Circle, PatternShape::Star]);
+    assert_eq!(steps(&h), before + 1);
+    // The one that was dragged is the one being changed.
+    press(&mut h, "Polygon");
+    press(&mut h, "Make It a Gap");
+    assert_eq!((spec(&h).mix[0].shape, spec(&h).mix[0].size), (PatternShape::Polygon, 0.0));
+    press(&mut h, "Row by Row");
+    assert_eq!(spec(&h).order, PatternOrder::Rows);
+    press(&mut h, "Remove Shape");
+    press(&mut h, "Remove Shape");
+    assert_eq!((kinds(&h), spec(&h).mix.len()), (vec![PatternShape::Star], 0));
 }

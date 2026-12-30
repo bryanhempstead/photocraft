@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 
 use egui::{Color32, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
-use photocraft_doc::pattern_fill::{ControlKind, CornerKind, PatternControl, PatternFill, PatternLayout, PatternPreset, PatternShape, Tiling};
+use photocraft_doc::pattern_fill::{
+    ControlKind, CornerKind, MAX_PIECES, PatternControl, PatternFill, PatternLayout, PatternOrder, PatternPiece, PatternPreset, PatternShape, Tiling,
+};
 use photocraft_doc::{Document, LayerContent, LayerId};
 use photocraft_engine::pattern_fill_cmds as cmds;
 use photocraft_vector::pattern_presets as presets;
@@ -21,18 +23,18 @@ pub const OPEN: &str = "window.shapePattern";
 
 const WIDTH: f32 = 320.0;
 /// Between controls in a row, and between rows.
-const GAP: f32 = 8.0;
-const ROWS: f32 = 12.0;
-const ROW: f32 = 24.0;
+pub(crate) const GAP: f32 = 8.0;
+pub(crate) const ROWS: f32 = 12.0;
+pub(crate) const ROW: f32 = 24.0;
 const LABEL: f32 = 76.0;
 const FIELD: f32 = 74.0;
 /// Inside the scroll bar; a button is half of it.
-const INNER: f32 = WIDTH - 12.0;
+pub(crate) const INNER: f32 = WIDTH - 12.0;
 const HALF: f32 = (INNER - GAP) / 2.0;
 const ACROSS: usize = 4;
-const THUMB: usize = 112;
+pub(crate) const THUMB: usize = 112;
 /// Points within which a handle is grabbed.
-const GRAB: f32 = 9.0;
+pub(crate) const GRAB: f32 = 9.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Part {
@@ -54,6 +56,8 @@ pub struct PatternPanel {
     /// Counts drags, so that each is its own undo step.
     drags: u64,
     thumbs: HashMap<String, TextureHandle>,
+    /// The shape of the mix being changed.
+    piece: usize,
 }
 
 /// The active layer's pattern settings.
@@ -79,7 +83,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
     }
 }
 
-fn run(app: &mut PhotocraftApp, cmd: &str, p: Value) {
+pub(crate) fn run(app: &mut PhotocraftApp, cmd: &str, p: Value) {
     if let Err(e) = app.run(cmd, p) {
         app.ui.status = e;
         app.ui.status_error = true;
@@ -113,33 +117,38 @@ impl Shop {
         Some(id)
     }
 
-    /// A picture with its name under it. True when clicked.
     fn tile(&self, panel: &mut PatternPanel, ui: &mut Ui, key: &str, name: &str, picked: bool, preset: &dyn Fn() -> PatternPreset) -> Response {
-        let t = Tokens::get(ui.ctx());
-        let w = (ui.max_rect().width() - GAP * (ACROSS as f32 - 1.0)) / ACROSS as f32;
-        let (r, resp) = ui.allocate_exact_size(vec2(w, w + 18.0), Sense::click());
-        let pic = Rect::from_min_size(r.min, vec2(w, w));
-        let edge = if picked { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, if resp.hovered() { t.text_dim } else { t.field_border }) };
-        ui.painter().rect(pic, t.radius_sm, t.field, edge, StrokeKind::Inside);
-        if let Some(tex) = self.picture(panel, ui.ctx(), key, preset) {
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().image(tex, pic.shrink(5.0), uv, if picked { t.text } else { t.text_dim });
-        } else {
-            ui.painter().text(pic.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(14.0), t.text_dim);
-        }
-        let font = egui::FontId::proportional(10.5);
-        let ink = if picked { t.text } else { t.text_dim };
-        let mut job = egui::text::LayoutJob::simple_singleline(tl!(name).to_string(), font, ink);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(w);
-        let g = ui.painter().layout_job(job);
-        ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, pic.bottom() + 4.0), g, ink);
-        let label = name.to_string();
-        resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, picked, &label));
-        resp.on_hover_text(tl!(name))
+        let tex = self.picture(panel, ui.ctx(), key, preset);
+        tile(ui, name, picked, tex)
     }
 }
 
-fn wrap(ui: &mut Ui, n: usize, mut each: impl FnMut(&mut Ui, usize)) {
+/// A picture (a dot while it is not drawn yet) with its name under it, to click.
+pub(crate) fn tile(ui: &mut Ui, name: &str, picked: bool, tex: Option<egui::TextureId>) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let w = (ui.max_rect().width() - GAP * (ACROSS as f32 - 1.0)) / ACROSS as f32;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, w + 18.0), Sense::click());
+    let pic = Rect::from_min_size(r.min, vec2(w, w));
+    let edge = if picked { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, if resp.hovered() { t.text_dim } else { t.field_border }) };
+    ui.painter().rect(pic, t.radius_sm, t.field, edge, StrokeKind::Inside);
+    if let Some(tex) = tex {
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        ui.painter().image(tex, pic.shrink(5.0), uv, if picked { t.text } else { t.text_dim });
+    } else {
+        ui.painter().text(pic.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(14.0), t.text_dim);
+    }
+    let font = egui::FontId::proportional(10.5);
+    let ink = if picked { t.text } else { t.text_dim };
+    let mut job = egui::text::LayoutJob::simple_singleline(tl!(name).to_string(), font, ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(w);
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, pic.bottom() + 4.0), g, ink);
+    let label = name.to_string();
+    resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, picked, &label));
+    resp.on_hover_text(tl!(name))
+}
+
+pub(crate) fn wrap(ui: &mut Ui, n: usize, mut each: impl FnMut(&mut Ui, usize)) {
     for row in (0..n).step_by(ACROSS) {
         ui.horizontal(|ui| {
             for i in row..(row + ACROSS).min(n) {
@@ -152,7 +161,7 @@ fn wrap(ui: &mut Ui, n: usize, mut each: impl FnMut(&mut Ui, usize)) {
 // ---- Rows ----
 
 /// One line: a name, then controls of the same height.
-fn row(ui: &mut Ui, name: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn row(ui: &mut Ui, name: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
     let t = Tokens::get(ui.ctx());
     ui.allocate_ui_with_layout(vec2(ui.available_width(), ROW), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_height(ROW);
@@ -164,7 +173,7 @@ fn row(ui: &mut Ui, name: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 /// Name, slider and number. Returns the new value.
-fn number(ui: &mut Ui, name: &str, v: f64, (lo, hi): (f64, f64), unit: &str, tip: &str) -> Option<f64> {
+pub(crate) fn number(ui: &mut Ui, name: &str, v: f64, (lo, hi): (f64, f64), unit: &str, tip: &str) -> Option<f64> {
     let mut x = v as f32;
     let before = x;
     row(ui, name, tip, |ui| {
@@ -183,20 +192,20 @@ fn number(ui: &mut Ui, name: &str, v: f64, (lo, hi): (f64, f64), unit: &str, tip
     (x != before).then_some(f64::from(x))
 }
 
-fn choice<T: PartialEq + Clone>(ui: &mut Ui, name: &str, id: &str, now: T, options: &[(T, &str)], tip: &str) -> Option<T> {
+pub(crate) fn choice<T: PartialEq + Clone>(ui: &mut Ui, name: &str, id: &str, now: T, options: &[(T, &str)], tip: &str) -> Option<T> {
     let mut v = now;
     let mut changed = false;
     row(ui, name, tip, |ui| changed = widgets::dropdown(ui, id, &mut v, options, ui.available_width()));
     changed.then_some(v)
 }
 
-fn check(ui: &mut Ui, on: bool, name: &str, tip: &str) -> bool {
+pub(crate) fn check(ui: &mut Ui, on: bool, name: &str, tip: &str) -> bool {
     let mut v = on;
     widgets::checkbox(ui, &mut v, name).on_hover_text(tl!(tip));
     v != on
 }
 
-fn button(ui: &mut Ui, name: &str, tip: &str) -> bool {
+pub(crate) fn button(ui: &mut Ui, name: &str, tip: &str) -> bool {
     ui.add_sized(vec2(HALF, ROW), egui::Button::new(RichText::new(tl!(name)).size(12.0))).on_hover_text(tl!(tip)).clicked()
 }
 
@@ -208,9 +217,13 @@ fn ask(out: &mut Vec<Value>, key: &str, v: impl Into<Value>) {
 // ---- The panel ----
 
 pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if !app.pattern_panel.open || app.session.active().is_none() {
-        return;
+    if app.pattern_panel.open && app.session.active().is_some() {
+        app.pattern_panel.open = panel(ctx, app.last_canvas_rect, "shape-pattern", "Shape Pattern", |ui| body(app, ui));
     }
+}
+
+/// A floating panel at the canvas' right edge that scrolls. False once closed.
+pub(crate) fn panel(ctx: &egui::Context, canvas: Rect, id: &str, title: &str, add: impl FnOnce(&mut Ui)) -> bool {
     let t = Tokens::get(ctx);
     let frame = egui::Frame::NONE
         .fill(t.card)
@@ -218,10 +231,9 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .corner_radius(egui::CornerRadius::same(t.radius_lg as u8))
         .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: t.shadow })
         .inner_margin(egui::Margin::same(ROWS as i8));
-    let canvas = app.last_canvas_rect;
     let mut open = true;
-    egui::Window::new(tl!("Shape Pattern"))
-        .id(egui::Id::new("shape-pattern"))
+    egui::Window::new(tl!(title))
+        .id(egui::Id::new(id))
         .title_bar(false)
         .resizable(false)
         .frame(frame)
@@ -230,7 +242,7 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             ui.set_width(WIDTH);
             ui.spacing_mut().item_spacing = vec2(GAP, ROWS);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tl!("Shape Pattern")).font(theme::semibold(13.0)).color(t.text));
+                ui.label(RichText::new(tl!(title)).font(theme::semibold(13.0)).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     open = !crate::icons::button(ui, "x", 20.0, false, tl!("Close")).clicked();
                 });
@@ -240,10 +252,10 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).auto_shrink([false, true]).show(ui, |ui| {
                 // Clear of the scroll bar.
                 ui.set_width(INNER);
-                body(app, ui);
+                add(ui);
             });
         });
-    app.pattern_panel.open = open;
+    open
 }
 
 fn body(app: &mut PhotocraftApp, ui: &mut Ui) {
@@ -261,7 +273,7 @@ fn body(app: &mut PhotocraftApp, ui: &mut Ui) {
     if crate::folds::header(ui, "shapePattern.layout", "Layout") {
         layout(&mut app.pattern_panel, ui, &shop, &f, &mut out);
     }
-    if !f.is_cells() && crate::folds::header(ui, "shapePattern.shape", "Shape") {
+    if !f.is_cells() && crate::folds::header(ui, "shapePattern.shape", "Shapes") {
         shape(app, ui, &shop, id, &f, &mut out);
     }
     if crate::folds::header(ui, "shapePattern.size", "Size") {
@@ -284,7 +296,7 @@ fn body(app: &mut PhotocraftApp, ui: &mut Ui) {
 
 fn preset_grid(app: &mut PhotocraftApp, ui: &mut Ui, shop: &Shop, has_pattern: bool) {
     let groups: Vec<&str> = presets::GROUPS.into_iter().chain([cmds::MINE]).collect();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (i, g) in groups.iter().enumerate() {
             let on = app.pattern_panel.group == i;
             let tab = widgets::pill_tab(ui, tl!(g), on);
@@ -399,6 +411,22 @@ fn layout(panel: &mut PatternPanel, ui: &mut Ui, shop: &Shop, f: &PatternFill, o
     {
         ask(out, "angle", v);
     }
+    let lattice = matches!(f.layout, PatternLayout::Grid | PatternLayout::Hex | PatternLayout::Diamond);
+    if lattice || f.layout == PatternLayout::Rings {
+        let own = if f.layout == PatternLayout::Hex { 0.5 } else { 0.0 };
+        if let Some(v) = number(ui, "Row Offset", f.row_shift.unwrap_or(own) * 100.0, (0.0, 100.0), "%", "Moves rows along by this much of the spacing") {
+            ask(out, "rowShift", v / 100.0);
+        }
+        if lattice
+            && let Some(v) =
+                number(ui, "Column Offset", f.column_shift * 100.0, (0.0, 100.0), "%", "Moves every other column down by this much of the row spacing")
+        {
+            ask(out, "columnShift", v / 100.0);
+        }
+        if check(ui, f.row_step, "Each Row Further", "Every row moves on from the last, like stairs, instead of every other row") {
+            out.push(json!({"rowStep": !f.row_step}));
+        }
+    }
     ui.horizontal(|ui| {
         if check(ui, f.cutout, "Cut Out", "Fills the area and leaves the shapes open") {
             out.push(json!({"cutout": !f.cutout}));
@@ -416,7 +444,7 @@ fn layout(panel: &mut PatternPanel, ui: &mut Ui, shop: &Shop, f: &PatternFill, o
 }
 
 /// Paths that can be repeated: `customFrom` value and name.
-fn own_paths(doc: &Document) -> Vec<(Value, String)> {
+pub(crate) fn own_paths(doc: &Document) -> Vec<(Value, String)> {
     let mut v = Vec::new();
     if doc.work_path.as_ref().is_some_and(|p| !p.is_empty()) {
         v.push((json!("work"), tl!("Work Path").to_string()));
@@ -427,29 +455,153 @@ fn own_paths(doc: &Document) -> Vec<(Value, String)> {
     v
 }
 
+/// A shape by itself in the middle of a tile.
+fn portrait(p: &PatternPiece) -> PatternPreset {
+    // One large shape instead of a field of small ones.
+    let long = if matches!(p.shape, PatternShape::Slot | PatternShape::Rectangle) { p.stretch.max(1.0) } else { 1.0 };
+    let f = PatternFill {
+        layout: PatternLayout::Grid,
+        auto: false,
+        size: 6.6 / long * p.size.clamp(0.0, 1.0),
+        spacing: [20.0; 2],
+        margin: 0.0,
+        ..Default::default()
+    };
+    plain(f.with_shape(p))
+}
+
+fn order_picture(order: PatternOrder) -> PatternPreset {
+    let piece = |shape, size| PatternPiece { shape, size, sides: 5, inner: 0.45, ..Default::default() };
+    let mix = vec![piece(PatternShape::Circle, 0.5), piece(PatternShape::Star, 1.0)];
+    plain(PatternFill { layout: PatternLayout::Grid, order, mix, auto: false, size: 1.9, spacing: [2.6; 2], margin: 0.0, seed: 4, ..Default::default() })
+}
+
+/// The shapes of the pattern in their order: click one to change it, drag it to another place.
+fn piece_strip(panel: &mut PatternPanel, ui: &mut Ui, shop: &Shop, pieces: &mut Vec<PatternPiece>) -> bool {
+    const IN_ROW: usize = 6;
+    let t = Tokens::get(ui.ctx());
+    let side = ((INNER - GAP * (IN_ROW as f32 - 1.0)) / IN_ROW as f32).floor();
+    let full = pieces.len() >= MAX_PIECES;
+    let n = pieces.len() + usize::from(!full);
+    let rows = n.div_ceil(IN_ROW);
+    let (all, _) = ui.allocate_exact_size(vec2(INNER, rows as f32 * (side + GAP) - GAP), Sense::hover());
+    let place = |i: usize| Rect::from_min_size(all.min + vec2((i % IN_ROW) as f32, (i / IN_ROW) as f32) * (side + GAP), vec2(side, side));
+    let mut moved = None;
+    for (i, p) in pieces.iter().enumerate() {
+        let mut r = place(i);
+        let resp = ui.interact(r, ui.id().with(("piece", i)), Sense::click_and_drag());
+        let name = if p.size > 0.0 { format!("{} {}", i + 1, tl!(p.shape.label())) } else { format!("{} {}", i + 1, tl!("Gap")) };
+        let picked = panel.piece == i;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, picked, &name));
+        if resp.clicked() || resp.drag_started() {
+            panel.piece = i;
+        }
+        let to = resp
+            .interact_pointer_pos()
+            .and_then(|q| (0..pieces.len()).min_by(|a, b| place(*a).center().distance(q).total_cmp(&place(*b).center().distance(q))));
+        let mut painter = ui.painter().clone();
+        if resp.dragged() {
+            r = r.translate(resp.total_drag_delta().unwrap_or_default());
+            painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id()));
+            if let Some(to) = to.filter(|to| *to != i) {
+                ui.painter().rect_stroke(place(to), t.radius_sm, Stroke::new(2.0, t.accent), StrokeKind::Outside);
+            }
+        }
+        if resp.drag_stopped() {
+            moved = to.filter(|to| *to != i).map(|to| (i, to));
+        }
+        let edge = if picked { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, if resp.hovered() { t.text_dim } else { t.field_border }) };
+        painter.rect(r, t.radius_sm, t.field, edge, StrokeKind::Inside);
+        if p.size > 0.0 {
+            if let Some(tex) = shop.picture(panel, ui.ctx(), &format!("piece-{p:?}"), &|| portrait(p)) {
+                painter.image(tex, r.shrink(4.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), t.text);
+            }
+        } else {
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, tl!("Gap"), egui::FontId::proportional(10.5), t.text_dim);
+        }
+        resp.on_hover_text(format!("{name}\n{}", tl!("Drag to change the order")));
+    }
+    let mut changed = false;
+    if !full {
+        let r = place(pieces.len());
+        let resp = ui.interact(r, ui.id().with("piece-add"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tl!("Add Shape")));
+        ui.painter().rect(r, t.radius_sm, t.field, Stroke::new(1.0, if resp.hovered() { t.accent } else { t.field_border }), StrokeKind::Inside);
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(20.0), t.text);
+        if resp.clicked() {
+            // Something that shows next to what is there.
+            let shape = [PatternShape::Star, PatternShape::Circle, PatternShape::Rectangle, PatternShape::Polygon, PatternShape::Slot]
+                .into_iter()
+                .find(|s| pieces.iter().all(|p| p.shape != *s))
+                .unwrap_or_default();
+            let sides = if shape == PatternShape::Star { 5 } else { 6 };
+            let stretch = if shape == PatternShape::Rectangle { 1.0 } else { 3.0 };
+            pieces.push(PatternPiece { shape, sides, stretch, size: 0.6, ..Default::default() });
+            panel.piece = pieces.len() - 1;
+            changed = true;
+        }
+        resp.on_hover_text(tl!("Add another shape to the pattern"));
+    }
+    if let Some((from, to)) = moved {
+        let p = pieces.remove(from);
+        pieces.insert(to, p);
+        panel.piece = to;
+        changed = true;
+    }
+    changed
+}
+
 fn shape(app: &mut PhotocraftApp, ui: &mut Ui, shop: &Shop, _id: LayerId, f: &PatternFill, out: &mut Vec<Value>) {
     let paths = app.session.active().map(|d| own_paths(&d.doc)).unwrap_or_default();
+    let mut pieces = f.pieces();
+    let mixed = pieces.len() > 1;
+    // What changed: names the undo step of a drag.
+    let mut key = piece_strip(&mut app.pattern_panel, ui, shop, &mut pieces).then_some("");
+    let at = app.pattern_panel.piece.min(pieces.len() - 1);
+    app.pattern_panel.piece = at;
+    if mixed {
+        let mut remove = false;
+        ui.horizontal(|ui| {
+            if button(ui, "Remove Shape", "Takes the picked shape out of the pattern") {
+                remove = true;
+            }
+            let gap = pieces[at].size <= 0.0;
+            if button(ui, if gap { "Fill the Gap" } else { "Make It a Gap" }, "Leaves this place in the order empty") {
+                pieces[at].size = if gap { 1.0 } else { 0.0 };
+                key = Some("");
+            }
+        });
+        if remove {
+            pieces.remove(at);
+            key = Some("");
+        }
+        wrap(ui, PatternOrder::ALL.len(), |ui, i| {
+            let o = PatternOrder::ALL[i];
+            if shop.tile(&mut app.pattern_panel, ui, &format!("order-{}", o.key()), o.label(), o == f.order, &|| order_picture(o)).clicked() {
+                ask(out, "order", o.key());
+            }
+        });
+        if f.order == PatternOrder::Random && button(ui, "Shuffle Shapes", "Another random order") {
+            out.push(json!({"seed": f.seed.wrapping_add(1)}));
+        }
+        widgets::hairline(ui);
+    }
+    let at = at.min(pieces.len() - 1);
+    let p = &mut pieces[at];
     wrap(ui, PatternShape::ALL.len(), |ui, i| {
         let s = PatternShape::ALL[i];
         let mine = s == PatternShape::Custom;
         // The user's own shape as it is; a leaf until there is one.
-        let custom = f.custom.clone().filter(|_| mine);
-        let key = custom.as_ref().map_or_else(|| format!("shape-{}", s.key()), |c| format!("shape-own-{c:?}"));
-        let made = || {
-            let spec = PatternFill { shape: s, layout: PatternLayout::Grid, custom: custom.clone().or_else(|| mine.then(leaf)), ..Default::default() };
-            // One large shape instead of a field of small ones.
-            plain(PatternFill {
-                auto: false,
-                size: if s == PatternShape::Slot || s == PatternShape::Rectangle { 2.4 } else { 6.0 },
-                spacing: [20.0; 2],
-                margin: 0.0,
-                ..spec
-            })
-        };
-        if shop.tile(&mut app.pattern_panel, ui, &key, s.label(), s == f.shape, &made).clicked() {
-            match (mine && f.custom.is_none(), paths.first()) {
-                (false, _) => ask(out, "shape", s.key()),
-                (true, Some((from, _))) => out.push(json!({"customFrom": from})),
+        let custom = p.custom.clone().filter(|_| mine);
+        let id = custom.as_ref().map_or_else(|| format!("shape-{}", s.key()), |c| format!("shape-own-{c:?}"));
+        let made = || portrait(&PatternPiece { shape: s, custom: custom.clone().or_else(|| mine.then(leaf)), ..Default::default() });
+        if shop.tile(&mut app.pattern_panel, ui, &id, s.label(), s == p.shape, &made).clicked() {
+            match (mine && p.custom.is_none(), paths.first()) {
+                (false, _) => {
+                    p.shape = s;
+                    key = Some("");
+                }
+                (true, Some((from, _))) => out.push(json!({"customFrom": from, "piece": at})),
                 (true, None) => {
                     app.ui.status = tl!("Draw a path with the Pen tool, or a shape, to repeat it here").into();
                     app.ui.status_error = true;
@@ -457,40 +609,66 @@ fn shape(app: &mut PhotocraftApp, ui: &mut Ui, shop: &Shop, _id: LayerId, f: &Pa
             }
         }
     });
-    if f.shape == PatternShape::Custom && !paths.is_empty() {
+    if p.shape == PatternShape::Custom && !paths.is_empty() {
         let options: Vec<_> = std::iter::once((usize::MAX, "Choose…")).chain(paths.iter().enumerate().map(|(i, p)| (i, p.1.as_str()))).collect();
         if let Some((from, _)) = choice(ui, "Path", "shape-pattern-path", usize::MAX, &options, "The path or shape to repeat").and_then(|i| paths.get(i)) {
-            out.push(json!({"customFrom": from}));
+            out.push(json!({"customFrom": from, "piece": at}));
         }
     }
-    if matches!(f.shape, PatternShape::Slot | PatternShape::Rectangle)
-        && let Some(v) = number(ui, "Length", f.stretch, (1.0, 20.0), "×", "How long, in widths")
+    if mixed
+        && p.size > 0.0
+        && let Some(v) = number(ui, "Shape Size", p.size * 100.0, (5.0, 200.0), "%", "This shape next to the others")
     {
-        ask(out, "stretch", v);
+        p.size = v.max(5.0) / 100.0;
+        key = Some("size");
     }
-    if matches!(f.shape, PatternShape::Polygon | PatternShape::Star) {
-        let name = if f.shape == PatternShape::Star { "Points" } else { "Sides" };
-        if let Some(v) = number(ui, name, f64::from(f.sides), (3.0, 24.0), "", "How many")
-            && v.round() as u32 != f.sides
+    if matches!(p.shape, PatternShape::Slot | PatternShape::Rectangle)
+        && let Some(v) = number(ui, "Length", p.stretch, (1.0, 20.0), "×", "How long, in widths")
+    {
+        p.stretch = v;
+        key = Some("stretch");
+    }
+    if matches!(p.shape, PatternShape::Polygon | PatternShape::Star) {
+        let name = if p.shape == PatternShape::Star { "Points" } else { "Sides" };
+        if let Some(v) = number(ui, name, f64::from(p.sides), (3.0, 24.0), "", "How many")
+            && v.round() as u32 != p.sides
         {
-            ask(out, "sides", v.round() as u32);
+            p.sides = v.round() as u32;
+            key = Some("sides");
         }
     }
-    if f.shape == PatternShape::Star
-        && let Some(v) = number(ui, "Waist", f.inner * 100.0, (5.0, 100.0), "%", "How deep the notches between the points go")
+    if p.shape == PatternShape::Star
+        && let Some(v) = number(ui, "Waist", p.inner * 100.0, (5.0, 100.0), "%", "How deep the notches between the points go")
     {
-        ask(out, "inner", v / 100.0);
+        p.inner = v / 100.0;
+        key = Some("inner");
     }
-    if f.shape != PatternShape::Circle {
-        if let Some(v) = number(ui, "Rotate", f.spin, (-180.0, 180.0), "°", "Turns each shape about its own middle") {
-            ask(out, "spin", v);
-        }
-        let turning =
-            matches!(f.layout, PatternLayout::Rings | PatternLayout::Spiral | PatternLayout::Sunflower | PatternLayout::Outline | PatternLayout::Flow);
-        if turning && check(ui, f.follow, "Follow the Layout", "Shapes turn with the ring, spiral, outline or flow") {
-            out.push(json!({"follow": !f.follow}));
-        }
+    if p.shape != PatternShape::Circle
+        && let Some(v) = number(ui, "Rotate", p.spin, (-180.0, 180.0), "°", "Turns each shape about its own middle")
+    {
+        p.spin = v;
+        key = Some("spin");
     }
+    let round = pieces.iter().all(|p| p.shape == PatternShape::Circle);
+    let turning = matches!(f.layout, PatternLayout::Rings | PatternLayout::Spiral | PatternLayout::Sunflower | PatternLayout::Outline | PatternLayout::Flow);
+    if !round && turning && check(ui, f.follow, "Follow the Layout", "Shapes turn with the ring, spiral, outline or flow") {
+        out.push(json!({"follow": !f.follow}));
+    }
+    if let Some(key) = key {
+        let mut p = if pieces.len() > 1 { json!({"mix": pieces}) } else { single(&pieces[0], mixed) };
+        if !key.is_empty() {
+            p["coalesce"] = json!(format!("shape-pattern-{key}-{at}"));
+        }
+        out.push(p);
+    }
+}
+
+/// The change that makes `p` the only shape. A mix hands its last shape over with its own path.
+fn single(p: &PatternPiece, from_mix: bool) -> Value {
+    if from_mix {
+        return json!({"mix": [PatternPiece { size: 1.0, ..p.clone() }]});
+    }
+    json!({"shape": p.shape, "stretch": p.stretch, "sides": p.sides, "inner": p.inner, "spin": p.spin})
 }
 
 /// What "My Path" shows before there is one.

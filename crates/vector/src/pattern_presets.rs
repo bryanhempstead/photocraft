@@ -1,14 +1,15 @@
 //! Ready-made pattern fills, and how any preset (built in or saved) is brought to a new area.
 
 use photocraft_doc::pattern_fill::{
-    ControlKind, CornerKind, PatternControl, PatternEdge, PatternFill, PatternLayout as L, PatternPreset, PatternShape as S, Tiling as T,
+    ControlKind, CornerKind, PatternControl, PatternEdge, PatternFill, PatternLayout as L, PatternOrder as O, PatternPiece, PatternPreset, PatternShape as S,
+    Tiling as T,
 };
 use photocraft_doc::{Knot, Path, Subpath};
 
 use crate::pattern::{Area, auto_pitch, fit};
 
 /// The groups of the presets menu.
-pub const GROUPS: [&str; 3] = ["Basic", "Tilings", "Cyberpunk"];
+pub const GROUPS: [&str; 4] = ["Basic", "Mixed", "Tilings", "Cyberpunk"];
 
 fn cells(layout: L, tiling: T) -> PatternFill {
     PatternFill { layout, tiling, edge: PatternEdge::Cut, ..PatternFill::default() }
@@ -41,6 +42,38 @@ pub fn builtin() -> Vec<PatternPreset> {
         ("Confetti", PatternFill { layout: L::Random, shape: S::Slot, stretch: 2.0, coverage: 0.3, spin: 30.0, ..d() }),
         ("Stars", PatternFill { shape: S::Star, sides: 5, inner: 0.45, coverage: 0.3, ..d() }),
         ("Fade", PatternFill { controls: vec![bottom], ..d() }),
+    ];
+    let one = |shape, size| PatternPiece { shape, size, ..Default::default() };
+    let long = |shape, size, stretch, spin| PatternPiece { shape, size, stretch, spin, ..Default::default() };
+    let star = |sides, inner, size| PatternPiece { shape: S::Star, sides, inner, size, ..Default::default() };
+    let ngon = |sides, size, spin| PatternPiece { shape: S::Polygon, sides, size, spin, ..Default::default() };
+    let mix = |layout, order, mix| PatternFill { layout, order, mix, ..d() };
+    let mixed = vec![
+        ("Dots & Stars", mix(L::Hex, O::Rows, vec![one(S::Circle, 0.6), star(5, 0.45, 1.0)])),
+        ("Big & Small", mix(L::Grid, O::Alternate, vec![one(S::Circle, 1.0), one(S::Circle, 0.4)])),
+        ("Plus & Dot", mix(L::Grid, O::Alternate, vec![star(4, 0.3, 1.0), one(S::Circle, 0.35)])),
+        ("Dash & Dot", mix(L::Hex, O::Alternate, vec![long(S::Slot, 0.4, 3.0, 0.0), one(S::Circle, 0.5)])),
+        ("Weave", mix(L::Grid, O::Alternate, vec![long(S::Slot, 0.3, 3.0, 0.0), long(S::Slot, 0.3, 3.0, 90.0)])),
+        (
+            "Steps",
+            PatternFill {
+                row_shift: Some(0.25),
+                row_step: true,
+                ..mix(L::Grid, O::Columns, vec![long(S::Rectangle, 0.5, 2.0, 0.0), long(S::Rectangle, 0.5, 1.0, 0.0)])
+            },
+        ),
+        ("Shapes", mix(L::Hex, O::Alternate, vec![one(S::Circle, 0.9), ngon(3, 1.0, 0.0), long(S::Rectangle, 0.75, 1.0, 0.0), star(5, 0.45, 1.0)])),
+        ("Checker", PatternFill { coverage: 0.6, ..mix(L::Grid, O::Alternate, vec![long(S::Rectangle, 1.0, 1.0, 0.0), long(S::Rectangle, 0.35, 1.0, 45.0)]) }),
+        (
+            "Party",
+            PatternFill {
+                spin: 15.0,
+                ..mix(L::Random, O::Random, vec![one(S::Circle, 0.6), star(5, 0.45, 1.0), ngon(3, 0.9, 0.0), long(S::Slot, 0.35, 2.5, 30.0)])
+            },
+        ),
+        ("Petals", mix(L::Rings, O::Alternate, vec![long(S::Slot, 0.45, 2.2, 90.0), one(S::Circle, 0.4)])),
+        ("Studs", mix(L::Diamond, O::Alternate, vec![ngon(6, 1.0, 0.0), one(S::Circle, 0.35)])),
+        ("Gaps", mix(L::Grid, O::Columns, vec![one(S::Circle, 1.0), one(S::Circle, 1.0), one(S::Circle, 0.0)])),
     ];
     let tilings = vec![
         ("Honeycomb", tile(T::Honeycomb)),
@@ -78,7 +111,7 @@ pub fn builtin() -> Vec<PatternPreset> {
     let group = |g: &str, v: Vec<(&str, PatternFill)>| -> Vec<PatternPreset> {
         v.into_iter().map(|(name, fill)| PatternPreset { name: name.into(), group: g.into(), pitch: 1.0, fill }).collect()
     };
-    [group(GROUPS[0], basic), group(GROUPS[1], tilings), group(GROUPS[2], cyber)].concat()
+    [group(GROUPS[0], basic), group(GROUPS[1], mixed), group(GROUPS[2], tilings), group(GROUPS[3], cyber)].concat()
 }
 
 /// `spec` as a preset that suits any area. The picture stays with the document.

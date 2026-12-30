@@ -128,6 +128,7 @@ pub mod stroke_constraint;
 pub mod stroke_trail;
 pub mod stylus;
 mod tab_strip;
+pub mod text_shape_ui;
 pub mod theme;
 pub mod tiff_options_ui;
 mod timeline_ui;
@@ -419,6 +420,9 @@ pub struct PhotocraftApp {
     pub(crate) gradient: gradient_ui::LiveGradient,
     /// Shape Pattern panel and its canvas handles.
     pub(crate) pattern_panel: pattern_fill_ui::PatternPanel,
+    pub(crate) text_shape: text_shape_ui::TextShapePanel,
+    /// How the text being edited is bent, for the caret (see [`Self::type_layout`]).
+    pub(crate) type_bend: Option<((u64, u64, u64), Option<photocraft_text::warp::Warp>)>,
     /// Filter › Camera Raw Filter dialog (camera_raw_ui).
     pub(crate) camera_raw: Option<camera_raw_ui::CameraRawDialog>,
     /// Filter › Adaptive Wide Angle dialog (wide_angle_ui).
@@ -543,6 +547,8 @@ impl PhotocraftApp {
             distort: Default::default(),
             gradient: Default::default(),
             pattern_panel: Default::default(),
+            text_shape: Default::default(),
+            type_bend: None,
             camera_raw: None,
             wide_angle: None,
             tone_hist: None,
@@ -1102,6 +1108,7 @@ impl eframe::App for PhotocraftApp {
         analysis_ui::windows(self, &ctx);
         timeline_ui::windows(self, &ctx);
         pattern_fill_ui::window(self, &ctx);
+        text_shape_ui::window(self, &ctx);
         workspace_ui::windows(self, &ctx);
         palette::show(self, &ctx);
         dialogs::show(self, &ctx);
