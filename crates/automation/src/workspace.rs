@@ -262,7 +262,8 @@ fn command_uses_ambient_path(id: &str, params: &Value) -> bool {
             // `data` wins over `path` in these commands; any `path` without it reads the filesystem.
             params.get("data").is_none() && params.get("path").is_some()
         }
-        "plugin.reload" => true,
+        "plugin.reload" | "edit.colorSettings.importPhotoshop" => true,
+        "swatches.import" | "view.guideLayout.presets" | "edit.keyboardShortcuts.importKys" | "actions.importAtn" => params.get("path").is_some(),
         // A garment or model file, a picture file, a folder to list.
         "clothing.new" | "clothing.set" | "clothing.addArt" | "clothing.garments" => {
             ["model", "path", "folder"].iter().any(|k| params.get(k).is_some()) || params.pointer("/garment/from").is_some_and(|f| f == "file")
@@ -581,6 +582,9 @@ mod tests {
             "filter.blurGallery.pathBlur"
                 | "filter.render.flame"
                 | "shape.create"
+                | "layer.newFillLayer.shapePattern"
+                | "pattern.fill.set"
+                | "type.textShape"
                 | "shape.edit"
                 | "shape.info"
                 | "shape.presets.list"
