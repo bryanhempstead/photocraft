@@ -61,7 +61,7 @@ pub fn begin_from_panel(app: &PhotocraftApp, ctx: &egui::Context, layer: LayerId
 
 /// A Move-tool drag of whole layers (not a selection or a floating piece) under way.
 fn move_drag(app: &PhotocraftApp) -> Option<[f64; 2]> {
-    let d = app.drag.as_ref().filter(|d| d.tool == Tool::Move && d.sel_move.is_none())?;
+    let d = app.drag.as_ref().filter(|d| d.tool == Tool::Move && !d.pick_box && d.sel_move.is_none())?;
     let st = app.session.active()?;
     let plain = app.ui.transform.is_none() && app.guide_drag.is_none() && st.doc.selection.is_none() && st.floating.is_none();
     plain.then_some(d.start)

@@ -56,14 +56,12 @@ fn moving_a_layer_changes_its_artboard_in_one_step() {
     assert_eq!(active(&s), sq);
     s.undo();
     assert_eq!((board(&s, sq), bounds(&s, sq)), (Some(a), Rect::new(10, 10, 30, 30)));
-    // Still touching its board: stays. Off every board: out, just above the board it left.
+    // Still touching its board: stays. Off every board: out, on top of the stack.
     run(&mut s, "layer.translate", json!({"dx": 75, "dy": 0}));
     assert_eq!(board(&s, sq), Some(a));
     run(&mut s, "layer.translate", json!({"dx": 60, "dy": 0}));
     assert_eq!(board(&s, sq), None);
-    let ids: Vec<LayerId> = s.active().unwrap().doc.layers.iter().map(|l| l.id).collect();
-    let at = |id| ids.iter().position(|x| *x == id).unwrap();
-    assert_eq!(at(sq), at(a) + 1);
+    assert_eq!(s.active().unwrap().doc.layers.last().map(|l| l.id), Some(sq));
     run(&mut s, "layer.translate", json!({"dx": 60, "dy": 0}));
     assert_eq!(board(&s, sq), Some(b));
 }
@@ -88,7 +86,7 @@ fn the_auto_nesting_lock_and_clipping_groups_are_kept() {
     let top = LayerId(run(&mut s, "layer.duplicate", json!({}))["layers"][0].as_u64().unwrap_or(active(&s).0));
     run(&mut s, "layer.setProps", json!({"layer": top.0, "clipped": true}));
     run(&mut s, "layer.translate", json!({"layer": sq.0, "dx": 200, "dy": 0}));
-    assert_eq!((board(&s, sq), board(&s, top)), (Some(a), Some(a)), "half a clipping group doesn't split it");
+    assert_eq!((board(&s, sq), board(&s, top)), (Some(b), Some(b)), "what is clipped to it comes along");
     s.undo();
     crate::layer_multi_cmds::set_selection(&mut s, vec![sq, top], Some(top), None).unwrap();
     run(&mut s, "layer.translate", json!({"dx": 200, "dy": 0}));
@@ -128,11 +126,11 @@ fn paste_lands_on_the_artboard_being_worked_on() {
     s.select_layer(sq).unwrap();
     run(&mut s, "edit.paste", json!({"view": [190, 0, 310, 100], "center": [250, 50]}));
     assert_eq!(board(&s, active(&s)), Some(b));
-    // Its own board, in view: where it was copied.
+    // Its own board, in view: centered there too.
     s.select_layer(sq).unwrap();
     run(&mut s, "edit.paste", json!({"view": [0, 0, 400, 100]}));
     let id = active(&s);
-    assert_eq!((board(&s, id), bounds(&s, id)), (Some(a), Rect::new(10, 10, 30, 30)));
+    assert_eq!((board(&s, id), bounds(&s, id)), (Some(a), Rect::new(40, 40, 60, 60)));
 }
 
 #[test]
@@ -190,4 +188,14 @@ fn a_click_ignores_what_an_artboard_cuts_off() {
     assert_eq!(at(20), json!(sq.0), "the square on A, not B's sky over it");
     assert_eq!(at(250), json!(sky.0));
     assert_eq!(at(150), Value::Null, "between the boards there is nothing");
+}
+
+/// Measured in Photoshop 2026: a layer in the gap that only grazes the next board stays loose.
+#[test]
+fn a_layer_grazing_a_board_stays_loose() {
+    let (mut s, _, b, sq) = session();
+    run(&mut s, "layer.translate", json!({"dx": 172, "dy": 0}));
+    assert_eq!((bounds(&s, sq).x1, board(&s, sq)), (202, None), "a tenth of it");
+    run(&mut s, "layer.translate", json!({"dx": 4, "dy": 0}));
+    assert_eq!(board(&s, sq), Some(b));
 }

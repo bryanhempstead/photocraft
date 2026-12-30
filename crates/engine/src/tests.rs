@@ -300,11 +300,76 @@ fn arrange_and_group() {
     s.execute("layer.arrange.bringToFront", json!({})).unwrap();
     let names: Vec<String> = s.active().unwrap().doc.layers.iter().map(|l| l.name.clone()).collect();
     assert_eq!(names, ["Background", "B", "A"]);
-    assert!(s.execute("layer.arrange.bringForward", json!({})).is_err());
+    // At the top already: nothing happens, as in Photoshop.
+    let steps = s.active().unwrap().history.past_len();
+    s.execute("layer.arrange.bringForward", json!({})).unwrap();
+    assert_eq!(s.active().unwrap().history.past_len(), steps);
     s.execute("layer.groupLayers", json!({})).unwrap();
     let doc = s.execute("document.inspect", json!({})).unwrap();
     assert_eq!(doc["layers"][0]["kind"], "Group");
     assert_eq!(doc["layers"][0]["children"][0]["name"], "A");
+}
+
+/// Checked against Photoshop 2026: the picked layers gather, then step past the next layer.
+#[test]
+fn arrange_moves_every_picked_layer_as_one_block() {
+    let run = |picked: &[&str], cmd: &str| {
+        let mut s = session_with_doc();
+        let ids: Vec<(&str, u64)> =
+            ["a", "b", "c", "d"].iter().map(|n| (*n, s.execute("layer.new.layer", json!({"name": n})).unwrap()["layer"].as_u64().unwrap())).collect();
+        for (i, p) in picked.iter().enumerate() {
+            let id = ids.iter().find(|(n, _)| n == p).unwrap().1;
+            s.execute("layer.select", json!({"layer": id, "mode": if i == 0 { "replace" } else { "add" }})).unwrap();
+        }
+        s.execute(cmd, json!({})).unwrap();
+        s.active().unwrap().doc.layers.iter().skip(1).map(|l| l.name.clone()).collect::<String>()
+    };
+    assert_eq!(run(&["a", "b"], "layer.arrange.bringForward"), "cabd");
+    assert_eq!(run(&["a", "c"], "layer.arrange.bringForward"), "bdac");
+    assert_eq!(run(&["a", "c"], "layer.arrange.bringToFront"), "bdac");
+    assert_eq!(run(&["c", "d"], "layer.arrange.sendBackward"), "acdb");
+    assert_eq!(run(&["d"], "layer.arrange.sendToBack"), "dabc", "above the Background");
+}
+
+/// Checked against Photoshop 2026.
+#[test]
+fn arranging_steps_out_of_groups_and_releases_clipped_layers() {
+    let mut s = session_with_doc();
+    let mut add = |n: &str| s.execute("layer.new.layer", json!({"name": n})).unwrap()["layer"].as_u64().unwrap();
+    let (a, b, c) = (add("a"), add("b"), add("c"));
+    let sel = |s: &mut Session, id: u64, mode: &str| s.execute("layer.select", json!({"layer": id, "mode": mode})).unwrap();
+    let names = |ls: &[photocraft_doc::Layer]| ls.iter().map(|l| if l.clipped { format!("^{}", l.name) } else { l.name.clone() }).collect::<Vec<_>>().join(" ");
+    let top = |s: &Session| names(&s.active().unwrap().doc.layers);
+    // A clipped layer whose base moves past it, or goes away, is released.
+    s.execute("layer.setProps", json!({"layer": c, "clipped": true})).unwrap();
+    sel(&mut s, b, "replace");
+    s.execute("layer.arrange.bringForward", json!({})).unwrap();
+    assert_eq!(top(&s), "Background a c b");
+    s.undo();
+    s.execute("layer.delete", json!({"layer": b})).unwrap();
+    assert_eq!(top(&s), "Background a c");
+    s.undo();
+    // A new layer between the two joins the clipping group.
+    sel(&mut s, b, "replace");
+    s.execute("layer.new.layer", json!({"name": "n"})).unwrap();
+    assert_eq!(top(&s), "Background a b ^n ^c");
+    s.undo();
+    s.execute("layer.setProps", json!({"layer": c, "clipped": false})).unwrap();
+    // Past a whole group, and out of it at its edges.
+    sel(&mut s, b, "replace");
+    sel(&mut s, c, "add");
+    s.execute("layer.groupLayers", json!({"name": "G"})).unwrap();
+    sel(&mut s, a, "replace");
+    s.execute("layer.arrange.bringForward", json!({})).unwrap();
+    assert_eq!(top(&s), "Background G a");
+    s.undo();
+    sel(&mut s, c, "replace");
+    s.execute("layer.arrange.bringForward", json!({})).unwrap();
+    assert_eq!(top(&s), "Background a G c");
+    s.undo();
+    sel(&mut s, b, "replace");
+    s.execute("layer.arrange.sendBackward", json!({})).unwrap();
+    assert_eq!(top(&s), "Background a b G");
 }
 
 #[test]

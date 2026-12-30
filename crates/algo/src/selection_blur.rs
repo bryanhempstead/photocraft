@@ -4,7 +4,7 @@
 //!
 //! * **Smooth** is a box average with edge-replicated borders: a running sum per line, `O(1)` per
 //!   pixel whatever the radius.
-//! * **Feather** is a Gaussian (`σ = radius / 2`, kernel truncated at `⌈3σ⌉` and normalized, zero
+//! * **Feather** is a Gaussian (`σ = radius`, kernel truncated at `⌈3σ⌉` and normalized, zero
 //!   outside the canvas). Small kernels are convolved directly. Wide ones are written as a short
 //!   cosine series over the kernel window, `k(j) ≈ a₀ + Σ aₖ cos(ωₖ j)`, and every term is a
 //!   sliding windowed sum `Σ m[x+j]·e^{iωₖj}` updated in `O(1)` per pixel, so the cost doesn't grow
@@ -155,10 +155,23 @@ fn box_line(src: &[f32], dst: &mut [f32], r: usize) {
     }
 }
 
+/// Whether every pixel is fully in or fully out.
+fn is_hard(m: &[f32]) -> bool {
+    m.iter().all(|v| *v == 0.0 || *v == 1.0)
+}
+
+/// Smooth's majority vote. A hard-edged selection stays hard; an anti-aliased one keeps an edge
+/// about a pixel wide (`slope` is the window's width).
+fn smooth_curve(v: f32, slope: f32, hard: bool) -> f32 {
+    if hard { f32::from(u8::from(v > 0.5)) } else { ((v - 0.5) * slope + 0.5).clamp(0.0, 1.0) }
+}
+
 /// Select › Modify › Smooth: box average of radius `round(r)` (edges replicated), then the
-/// contrast curve `(v − ½)·4 + ½` that re-hardens the edge and drops specks.
+/// majority vote of [`smooth_curve`], which drops specks.
 pub(crate) fn smooth(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
-    let curve = |v: f32| ((v - 0.5) * 4.0 + 0.5).clamp(0.0, 1.0);
+    let hard = is_hard(m);
+    let slope = 2.0 * r.clamp(0.0, 1e6).round() + 1.0;
+    let curve = move |v: f32| smooth_curve(v, slope, hard);
     let n = w.saturating_mul(h);
     if m.len() != n || n == 0 {
         return m.iter().map(|v| curve(*v)).collect();
@@ -539,12 +552,12 @@ impl CosKernel {
     }
 }
 
-/// Select › Modify › Feather: Gaussian blur of the mask with `σ = radius / 2`, the kernel
+/// Select › Modify › Feather: Gaussian blur of the mask with `σ = radius`, the kernel
 /// truncated at `⌈3σ⌉` and normalized, zero beyond the canvas.
 pub(crate) fn feather(m: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
     let n = w.saturating_mul(h);
     let sigma = if radius.is_finite() {
-        radius.max(0.0) / 2.0
+        radius.max(0.0)
     } else if radius > 0.0 {
         MAX_SIGMA
     } else {
@@ -614,11 +627,12 @@ mod tests {
         }
 
         pub fn smooth(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
-            box_blur(m, w, h, r.max(0.0).round() as usize).into_iter().map(|v| ((v - 0.5) * 4.0 + 0.5).clamp(0.0, 1.0)).collect()
+            let (n, hard) = (r.max(0.0).round(), super::super::is_hard(m));
+            box_blur(m, w, h, n as usize).into_iter().map(|v| super::super::smooth_curve(v, 2.0 * n + 1.0, hard)).collect()
         }
 
         pub fn feather(m: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
-            let sigma = radius.max(0.0) / 2.0;
+            let sigma = radius.max(0.0);
             if sigma < 0.1 {
                 return m.to_vec();
             }
@@ -696,8 +710,13 @@ mod tests {
     fn smooth_matches_direct_box() {
         for (w, h, seed) in [(97, 61, 4), (40, 150, 5), (13, 7, 6)] {
             for (kind, m) in masks(w, h, seed) {
-                for radius in [0.0, 0.4, 1.0, 2.0, 5.0, 16.0, 50.0, 500.0] {
-                    let d = max_diff(&smooth(&m, w, h, radius), &oracle::smooth(&m, w, h, radius));
+                for radius in [0.0f32, 0.4, 1.0, 2.0, 5.0, 16.0, 50.0, 500.0] {
+                    // A dead heat (half in, half out) may round either way on a hard edge.
+                    let avg = oracle::box_blur(&m, w, h, radius.round() as usize);
+                    let tie = |i: usize| is_hard(&m) && (avg[i] - 0.5).abs() < 1e-3;
+                    let (mut a, mut b) = (smooth(&m, w, h, radius), oracle::smooth(&m, w, h, radius));
+                    (0..a.len()).filter(|i| tie(*i)).for_each(|i| (a[i], b[i]) = (0.0, 0.0));
+                    let d = max_diff(&a, &b);
                     assert!(d <= 1.0 / 255.0, "{kind} {w}x{h} r {radius}: {d}");
                 }
             }

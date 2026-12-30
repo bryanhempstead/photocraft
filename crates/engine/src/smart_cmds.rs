@@ -507,6 +507,11 @@ fn any_layer(l: &Layer, f: &dyn Fn(&Layer) -> bool) -> bool {
 /// blend mode, clipping and label stay on the smart layer. The cache is the exact composite, so
 /// the document looks the same before and after.
 pub fn layer_to_smart(doc: &Document, l: &Layer) -> Result<Layer> {
+    to_smart(doc, l, false)
+}
+
+/// `layer_to_smart`; with `contents`, `l` is a group and its layers become the contents.
+fn to_smart(doc: &Document, l: &Layer, contents: bool) -> Result<Layer> {
     let canvas = doc.bounds();
     let background = l.name == "Background" && l.locks.position;
     let mut inner = l.clone();
@@ -528,7 +533,10 @@ pub fn layer_to_smart(doc: &Document, l: &Layer) -> Result<Layer> {
         // Nested PSD placed layers find their embedded files here.
         sub.metadata.psd_global_blocks = doc.metadata.psd_global_blocks.clone();
     }
-    sub.layers = vec![inner];
+    sub.layers = match inner.content {
+        LayerContent::Group(g) if contents => g.children,
+        _ => vec![inner],
+    };
 
     let has_fx = any_layer(l, &|x| x.effects.enabled && !x.effects.items.is_empty());
     let region = subtree_bounds(l, canvas).union(&canvas).inflate(if has_fx { 256 } else { 0 });
@@ -549,7 +557,9 @@ pub fn layer_to_smart(doc: &Document, l: &Layer) -> Result<Layer> {
     cache = photocraft_algo::resample::crop_surface(&cache, b);
     cache.prune();
 
-    shift_layer(&mut sub.layers[0], -b.x0, -b.y0);
+    for inner in &mut sub.layers {
+        shift_layer(inner, -b.x0, -b.y0);
+    }
     sub.size = Size::new(b.width(), b.height());
     let bytes = encode_source(&sub)?;
     // Seed the decode cache with the composite we already have.
@@ -573,12 +583,30 @@ pub fn layer_to_smart(doc: &Document, l: &Layer) -> Result<Layer> {
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_param(s, p)?;
+    let picked = if p.get("layer").is_some() { Vec::new() } else { crate::layer_multi_cmds::selected(s) };
     s.edit("Convert to Smart Object", |doc, active| {
+        // Several layers become one smart object, in the topmost one's place and with its name.
+        let ids = crate::layer_multi_cmds::top_level(doc, &picked);
+        let several = ids.len() > 1;
+        let id = ids.last().copied().filter(|_| several).unwrap_or(id);
         let l = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
-        let so = layer_to_smart(doc, l)?;
+        let so = if several {
+            let mut g = Layer::group(l.name.clone(), ids.iter().filter_map(|i| doc.layer(*i).cloned()).collect());
+            g.clipped = l.clipped;
+            to_smart(doc, &g, true)?
+        } else {
+            layer_to_smart(doc, l)?
+        };
         let new_id = so.id;
+        let before = doc.clone();
+        for other in ids.iter().filter(|i| several && **i != id) {
+            doc.remove(*other);
+        }
         let path = doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
         *doc.layer_at_mut(&path).ok_or(EngineError::NoLayer(id))? = so;
+        if several {
+            crate::nest::settle_clips(&before, doc, &[]);
+        }
         *active = Some(new_id);
         Ok(json!({"layer": new_id.0}))
     })

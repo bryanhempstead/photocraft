@@ -131,10 +131,11 @@ fn corners(r: [f64; 4]) -> [[f64; 2]; 4] {
 /// Start Free Transform on the active layer (or its selected pixels), or on the targeted unlinked
 /// layer mask, alpha channel or Quick Mask.
 pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String> {
+    use photocraft_engine::transform_cmds as tc;
     let target = crate::canvas::paint_target(app);
     let st = app.session.active().ok_or("no document")?;
     let doc = st.doc.clone();
-    let lone = photocraft_engine::transform_cmds::lone_target(&doc, st.active_layer, &json!({ "target": target })).map_err(|e| e.to_string())?.cloned();
+    let lone = tc::lone_target(&doc, st.active_layer, &json!({ "target": target })).map_err(|e| e.to_string())?.cloned();
     if let Some(surf) = lone {
         return begin_lone(app, ctx, doc, surf, target);
     }
@@ -143,7 +144,8 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     if matches!(layer.content, LayerContent::Adjustment(_)) && layer.mask.is_none() {
         return Err("Adjustment layers have nothing to transform".into());
     }
-    let b = photocraft_engine::transform_cmds::transform_bounds(&doc, layer);
+    let ids = tc::transform_targets(&doc, &photocraft_engine::layer_multi_cmds::selected(&app.session));
+    let b = tc::targets_frame(&doc, &ids);
     if b.is_empty() {
         return Err("Could not transform: the layer is empty".into());
     }
@@ -153,24 +155,33 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     // Preview document: the moving pixels removed (layer hidden, or the selection lifted out).
     let mut pd = (*doc).clone();
     let mut lifted = None;
-    if let Some(sel) = doc.selection.clone().filter(|_| !layer.is_group() && layer.surface().is_some()) {
+    if let Some(sel) = doc.selection.clone().filter(|_| ids.len() == 1 && !layer.is_group() && layer.surface().is_some()) {
         if let Some(surf) = pd.layer_mut(id).and_then(|l| l.surface_mut()) {
             let (l, rest) = photocraft_engine::transform_cmds::split_selected(surf, &sel);
             *surf = rest;
             lifted = Some(l);
         }
-    } else if let Some(l) = pd.layer_mut(id) {
-        l.visible = false;
+    } else {
+        for id in &ids {
+            if let Some(l) = pd.layer_mut(*id) {
+                l.visible = false;
+            }
+        }
     }
     // egui reports the renderer's limit in the app; offscreen harnesses only through the device.
     let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
-    let (image, uv) = preview_image(&doc, id, lifted.as_ref(), b, max_side);
+    let (image, uv) = preview_image(&doc, &ids, lifted.as_ref(), b, max_side);
     let texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{session}"), image, uv);
     app.transform_preview = Some(TransformPreview {
         session,
         doc: Arc::new(pd),
         texture,
-        opacity: layer.opacity * layer.fill_opacity,
+        // A flattened preview already has the layers' own opacity.
+        opacity: if ids.len() == 1 && (lifted.is_some() || matches!(layer.content, LayerContent::Raster(_))) {
+            layer.opacity * layer.fill_opacity
+        } else {
+            1.0
+        },
         gesture: None,
         warp_drag: None,
         split_tool: None,
@@ -182,6 +193,7 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     });
     app.ui.transform = Some(TransformSession {
         session,
+        layers: ids.iter().map(|l| l.0).collect(),
         layer: id.0,
         rect,
         quad: corners(rect),
@@ -201,7 +213,7 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
 /// its selected pixels, as Layer via Copy) and transforms the copy (#352).
 pub fn begin_copy(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String> {
     let selection = app.session.active().is_some_and(|d| d.doc.selection.is_some());
-    app.run(if selection { "layer.new.layerViaCopy" } else { "layer.duplicate" }, json!({}))?;
+    app.run(if selection { "layer.new.layerViaCopy" } else { "layer.duplicate" }, if selection { json!({}) } else { json!({"inPlace": true}) })?;
     if let Err(e) = begin(app, ctx) {
         take_back_made(app);
         return Err(e);
@@ -297,6 +309,7 @@ fn begin_lone(
     });
     app.ui.transform = Some(TransformSession {
         session,
+        layers: Vec::new(),
         layer,
         rect,
         quad: corners(rect),
@@ -356,6 +369,7 @@ pub fn begin_selection(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(
     });
     app.ui.transform = Some(TransformSession {
         session,
+        layers: Vec::new(),
         layer: layer.0,
         rect,
         quad: corners(rect),
@@ -431,12 +445,15 @@ pub fn leave_warp(app: &mut PhotocraftApp) {
 /// uv extent covering `b`.
 fn preview_image(
     doc: &Document,
-    id: LayerId,
+    ids: &[LayerId],
     lifted: Option<&photocraft_raster::Surface>,
     b: photocraft_geom::Rect,
     max_side: usize,
 ) -> (egui::ColorImage, [f32; 2]) {
-    let layer = doc.layer(id);
+    let layer = match ids {
+        [one] => doc.layer(*one),
+        _ => None,
+    };
     // Linked masks move with the pixels, so the moving texels carry them (#205).
     let mask = layer.and_then(|l| preview_mask(l, b));
     // Groups and type/fill layers preview from a flattened render of just that layer.
@@ -445,12 +462,9 @@ fn preview_image(
         (Some(s), _) => Some(s),
         (None, Some(s)) if layer.is_some_and(|l| matches!(l.content, LayerContent::Raster(_))) => Some(s),
         _ => {
+            // Just these layers, out of their groups and boards, so nothing beside them shows.
             let mut solo = doc.clone();
-            for l in solo.layers.iter_mut() {
-                if l.id != id && doc.layer(id).is_some_and(|_| !contains(l, id)) {
-                    l.visible = false;
-                }
-            }
+            solo.layers = doc.walk().into_iter().filter(|(_, _, l)| ids.contains(&l.id)).map(|(_, _, l)| l.clone()).collect();
             let buf = photocraft_compose::render(&solo, b);
             let mut s = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA8);
             let flat: Vec<f32> = buf.px.iter().flat_map(|p| *p).collect();
@@ -482,10 +496,6 @@ fn preview_mask(l: &photocraft_doc::Layer, b: photocraft_geom::Rect) -> Option<c
     linked_pixel.map(|m| PreviewMask { surface: m.surface.clone(), density: m.density })
 }
 
-fn contains(l: &photocraft_doc::Layer, id: LayerId) -> bool {
-    l.id == id || matches!(&l.content, LayerContent::Group(g) if g.children.iter().any(|c| contains(c, id)))
-}
-
 pub fn commit(app: &mut PhotocraftApp) {
     let Some(t) = app.ui.transform.take() else { return };
     app.transform_preview = None;
@@ -513,6 +523,9 @@ pub fn commit(app: &mut PhotocraftApp) {
             return; // untouched: nothing to do and no history step; a ⌥⌘T copy or a place stays
         }
         let mut p = json!({"layer": t.layer, "rect": t.rect, "quad": t.quad, "interpolation": t.interpolation});
+        if !t.layers.is_empty() {
+            p["layers"] = json!(t.layers);
+        }
         if let Some(target) = t.target {
             p["target"] = target;
         }
@@ -871,48 +884,22 @@ fn apply_drag(s: &mut TransformSession, g: Gesture, p: [f64; 2], mods: egui::Mod
             if mv.1 {
                 r[3] = v;
             }
-            // ⌥: symmetric about the reference point.
-            if mods.alt {
-                if mu.0 {
-                    r[2] = 2.0 * pu - r[0];
-                }
-                if mu.1 {
-                    r[0] = 2.0 * pu - r[2];
-                }
-                if mv.0 {
-                    r[3] = 2.0 * pv - r[1];
-                }
-                if mv.1 {
-                    r[1] = 2.0 * pv - r[3];
-                }
-            }
             // Corners scale proportionally by default; ⇧ frees them (the legacy preference swaps
             // the two, `corner_mods`).
-            let corner = matches!(g.hit, Hit::Corner(_));
-            if corner && !mods.shift {
-                let (sx, sy) = (r[2] - r[0], r[3] - r[1]);
-                let k = if sx.abs() > sy.abs() { sx.abs() } else { sy.abs() };
-                let (nx, ny) = (k * sx.signum(), k * sy.signum());
-                let (ax, ay) = if mods.alt { (pu, pv) } else { (if mu.0 { r[2] } else { r[0] }, if mv.0 { r[3] } else { r[1] }) };
-                let fx = if mods.alt {
-                    0.5
-                } else if mu.0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                let fy = if mods.alt {
-                    0.5
-                } else if mv.0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                r[0] = ax - nx * fx;
-                r[2] = r[0] + nx;
-                r[1] = ay - ny * fy;
-                r[3] = r[1] + ny;
+            let even = matches!(g.hit, Hit::Corner(_)) && !mods.shift;
+            // How far each axis stretches about the point that stays put: the opposite side, or
+            // with ⌥ the reference point, wherever it is.
+            let (au, av) = if mods.alt { (pu, pv) } else { (if mu.0 { 1.0 } else { 0.0 }, if mv.0 { 1.0 } else { 0.0 }) };
+            let stretch = |moves: (bool, bool), to: (f64, f64), at: f64| {
+                let (from, to) = if moves.0 { (0.0, to.0) } else { (1.0, to.1) };
+                if (moves.0 || moves.1) && (from - at).abs() > 1e-6 { (to - at) / (from - at) } else { 1.0 }
+            };
+            let (mut ku, mut kv) = (stretch(mu, (r[0], r[2]), au), stretch(mv, (r[1], r[3]), av));
+            if even {
+                let k = ku.abs().max(kv.abs());
+                (ku, kv) = (k * ku.signum(), k * kv.signum());
             }
+            r = [au - au * ku, av - av * kv, au + (1.0 - au) * ku, av + (1.0 - av) * kv];
             let map = |a: f64, b: f64| {
                 let (x, y) = h.apply(a, b);
                 [x, y]
@@ -1298,8 +1285,57 @@ fn readout(t: &TransformSession) -> (f64, f64, f64, f64) {
     let e = [t.quad[1][0] - t.quad[0][0], t.quad[1][1] - t.quad[0][1]];
     let f = [t.quad[3][0] - t.quad[0][0], t.quad[3][1] - t.quad[0][1]];
     let sx = (e[0].hypot(e[1]) / w0.max(1e-9)) * 100.0;
-    let sy = (f[0].hypot(f[1]) / h0.max(1e-9)) * 100.0;
-    (sx, sy, e[1].atan2(e[0]).to_degrees(), 0.0)
+    // Height is measured square to the top edge and the lean of the side is the skew, so skewing
+    // a box leaves its W and H alone, as Photoshop's numbers do.
+    let l = e[0].hypot(e[1]).max(1e-9);
+    let (along, across) = ((f[0] * e[0] + f[1] * e[1]) / l, ((e[0] * f[1] - e[1] * f[0]) / l).abs());
+    let sy = (across / h0.max(1e-9)) * 100.0;
+    let skew = if across > 1e-9 { (along / across).atan().to_degrees() } else { 0.0 };
+    (sx, sy, e[1].atan2(e[0]).to_degrees(), skew)
+}
+
+/// Lean the box sideways from `from` to `to` degrees about the reference point (the options bar's
+/// skew).
+fn skew_about_pivot(app: &mut PhotocraftApp, from: f64, to: f64) {
+    let Some(s) = app.ui.transform.as_mut() else { return };
+    let e = [s.quad[1][0] - s.quad[0][0], s.quad[1][1] - s.quad[0][1]];
+    let l = e[0].hypot(e[1]);
+    if l < 1e-9 {
+        return;
+    }
+    let (ex, ey) = (e[0] / l, e[1] / l);
+    let k = to.to_radians().tan() - from.to_radians().tan();
+    let c = s.pivot;
+    s.quad = s.quad.map(|q| {
+        let y = (q[1] - c[1]) * ex - (q[0] - c[0]) * ey;
+        [q[0] + ex * k * y, q[1] + ey * k * y]
+    });
+}
+
+/// The options bar's reference point locator: nine dots, the box's corners, edge middles and
+/// centre. The one the point is on is filled; a click moves it there.
+fn locator(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &TransformSession) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Reference point"));
+    let ink = crate::theme::Tokens::get(ui.ctx()).text;
+    let Some(h) = Homography::rect_to_quad([0.0, 0.0, 1.0, 1.0], t.quad) else { return };
+    let click = resp.interact_pointer_pos().filter(|_| resp.clicked());
+    for (i, j) in (0..3u8).flat_map(|j| (0..3u8).map(move |i| (i, j))) {
+        let c = rect.center() + vec2(f32::from(i) - 1.0, f32::from(j) - 1.0) * 8.0;
+        let dot = egui::Rect::from_center_size(c, vec2(5.0, 5.0));
+        let (x, y) = h.apply(f64::from(i) / 2.0, f64::from(j) / 2.0);
+        if (x - t.pivot[0]).hypot(y - t.pivot[1]) < 0.01 {
+            ui.painter().rect_filled(dot, 0.0, ink);
+        } else {
+            ui.painter().rect_stroke(dot, 0.0, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
+        }
+        if click.is_some_and(|p| egui::Rect::from_center_size(c, vec2(8.0, 8.0)).contains(p))
+            && let Some(s) = app.ui.transform.as_mut()
+        {
+            s.pivot = [x, y];
+        }
+    }
+    resp.on_hover_text(tl!("Reference point location"));
 }
 
 /// Width of the mode, cancel and commit cluster kept on the right of the options bar.
@@ -1345,7 +1381,8 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 fn transform_fields(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &TransformSession) {
     let tk = crate::theme::Tokens::get(ui.ctx());
-    let (sx, sy, angle, _) = readout(t);
+    let (sx, sy, angle, skew) = readout(t);
+    locator(app, ui, t);
     let lbl = |ui: &mut egui::Ui, s: &str| {
         ui.label(egui::RichText::new(s).color(tk.text_dim).size(12.0));
     };
@@ -1393,6 +1430,11 @@ fn transform_fields(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &TransformSes
     resp.on_hover_text(tl!("Rotate"));
     if crate::widgets::value_field(ui, &mut a, -180.0..=180.0, "°", 60.0).changed() {
         rotate_about_pivot(app, (a as f64 - angle).to_radians());
+    }
+    let mut k = skew as f32;
+    lbl(ui, tl!("Skew:"));
+    if crate::widgets::value_field(ui, &mut k, -89.0..=89.0, "°", 60.0).changed() {
+        skew_about_pivot(app, skew, f64::from(k));
     }
     crate::widgets::vline(ui, 22.0);
     lbl(ui, tl!("Interpolation:"));
@@ -1601,6 +1643,7 @@ mod tests {
 
     fn session() -> TransformSession {
         TransformSession {
+            layers: Vec::new(),
             session: 1,
             layer: 1,
             rect: [0.0, 0.0, 100.0, 50.0],
@@ -1613,6 +1656,29 @@ mod tests {
             made: None,
             mode: Default::default(),
         }
+    }
+
+    #[test]
+    fn skew_leaves_width_and_height_alone() {
+        let mut t = session();
+        t.quad = [[0.0, 0.0], [100.0, 0.0], [150.0, 50.0], [50.0, 50.0]];
+        let (w, h, a, k) = readout(&t);
+        assert!((w - 100.0).abs() < 1e-6 && (h - 100.0).abs() < 1e-6 && a.abs() < 1e-6 && (k - 45.0).abs() < 1e-6, "{w} {h} {a} {k}");
+    }
+
+    #[test]
+    fn alt_scales_about_a_moved_reference_point() {
+        let mut t = session();
+        t.rect = [0.0, 0.0, 100.0, 50.0];
+        t.quad = corners(t.rect);
+        t.pivot = [0.0, 50.0];
+        let g = Gesture { hit: Hit::Corner(1), start: [100.0, 0.0], quad0: t.quad, pivot0: t.pivot };
+        apply_drag(&mut t, g, [200.0, -50.0], egui::Modifiers::ALT);
+        assert!(close(t.quad, corners([0.0, -50.0, 200.0, 50.0])), "the point stays, the rest grows away from it");
+        // An edge lying on the point has nothing to stretch.
+        let g = Gesture { hit: Hit::Edge(3), start: [0.0, 25.0], quad0: corners(t.rect), pivot0: [0.0, 50.0] };
+        apply_drag(&mut t, g, [-20.0, 25.0], egui::Modifiers::ALT);
+        assert!(close(t.quad, corners([0.0, 0.0, 100.0, 50.0])));
     }
 
     #[test]
@@ -2330,7 +2396,7 @@ mod tests {
             let st = app.session.active().unwrap();
             let id = st.active_layer.unwrap();
             let b = photocraft_geom::Rect::new(8, 8, 24, 24);
-            let (img, _) = preview_image(&st.doc, id, None, b, 4096);
+            let (img, _) = preview_image(&st.doc, &[id], None, b, 4096);
             // Texel x = doc x − 8: x 10 is hidden by the mask, x 20 shows.
             assert_eq!(texel_alpha(&img, 12, 4), 255);
             assert_eq!(texel_alpha(&img, 2, 4), if linked { 0 } else { 255 }, "linked={linked}");
@@ -2345,7 +2411,7 @@ mod tests {
         let id = st.active_layer.unwrap();
         let (lifted, _) = photocraft_engine::transform_cmds::split_selected(st.doc.layer(id).unwrap().surface().unwrap(), &sel);
         let b = photocraft_geom::Rect::new(8, 8, 20, 24);
-        let (img, _) = preview_image(&st.doc, id, Some(&lifted), b, 4096);
+        let (img, _) = preview_image(&st.doc, &[id], Some(&lifted), b, 4096);
         assert_eq!(texel_alpha(&img, 2, 4), 0, "masked");
         assert_eq!(texel_alpha(&img, 10, 4), 255, "revealed");
     }

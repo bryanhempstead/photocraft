@@ -134,9 +134,9 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let (outer, inner) = match location.as_str() {
-            "inside" => (edge.clone(), sel::contract(&edge, w, h, width)),
-            "outside" => (sel::expand(&edge, w, h, width), edge.clone()),
-            _ => (sel::expand(&edge, w, h, width / 2.0), sel::contract(&edge, w, h, width / 2.0)),
+            "inside" => (edge.clone(), sel::contract_round(&edge, w, h, width)),
+            "outside" => (sel::expand_round(&edge, w, h, width), edge.clone()),
+            _ => (sel::expand_round(&edge, w, h, width / 2.0), sel::contract_round(&edge, w, h, width / 2.0)),
         };
         let band: Vec<f32> = outer.iter().zip(&inner).map(|(o, i)| (o - i).clamp(0.0, 1.0)).collect();
         let band = sel::mask_to_surface(&band, canvas);
@@ -261,9 +261,8 @@ fn clouds(s: &mut Session, p: &Value, difference: bool) -> Result<Value> {
 
 fn transform_preset(s: &mut Session, kind: &str) -> Result<Value> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
-    let id = d.active_layer.ok_or(EngineError::Other("no active layer".into()))?;
-    let l = d.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
-    let b = crate::transform_cmds::transform_bounds(&d.doc, l);
+    let ids = crate::transform_cmds::transform_targets(&d.doc, &crate::layer_multi_cmds::selected(s));
+    let b = crate::transform_cmds::targets_frame(&d.doc, &ids);
     if b.is_empty() {
         return Err(EngineError::Other("nothing to transform".into()));
     }
@@ -277,7 +276,7 @@ fn transform_preset(s: &mut Session, kind: &str) -> Result<Value> {
         "flipHorizontal" => [-1.0, 0.0, 0.0, 1.0, sx, 0.0],
         _ => [1.0, 0.0, 0.0, -1.0, 0.0, sy],
     };
-    s.execute("edit.transform", json!({"layer": id.0, "matrix": m, "interpolation": "nearest"}))
+    s.execute("edit.transform", json!({"matrix": m, "interpolation": "nearest"}))
 }
 
 // ---------- selection / clipboard ----------
@@ -423,7 +422,7 @@ fn is_empty_layer(l: &Layer) -> bool {
 
 fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_param(s, p)?;
-    s.edit("Ungroup Layers", |doc, active| {
+    let ids = s.edit("Ungroup Layers", |doc, active| {
         let path = doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
         let g = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
         let LayerContent::Group(group) = &g.content else {
@@ -433,13 +432,17 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         let (&idx, parent) = path.split_last().ok_or(EngineError::NoLayer(id))?;
         let sib = if parent.is_empty() { &mut doc.layers } else { doc.layer_at_mut(parent).and_then(Layer::children_mut).ok_or(EngineError::NoLayer(id))? };
         sib.remove(idx);
-        let top = children.last().map(|l| l.id);
+        let ids: Vec<LayerId> = children.iter().map(|l| l.id).collect();
         for (k, l) in children.into_iter().enumerate() {
             sib.insert(idx + k, l);
         }
-        *active = top.or_else(|| doc.top_layer());
-        Ok(())
+        *active = ids.last().copied().or_else(|| doc.top_layer());
+        Ok(ids)
     })?;
+    // Everything that was in the group stays selected (Photoshop).
+    if let Some(top) = ids.last().copied() {
+        crate::layer_multi_cmds::reselect(s, ids, Some(top));
+    }
     Ok(Value::Null)
 }
 

@@ -50,11 +50,27 @@ impl MovePreview {
 
 /// The whole-pixel offset of the current Move drag on document `idx`, if one is under way.
 fn drag_offset(app: &PhotocraftApp) -> Option<(i32, i32)> {
-    let d = app.drag.as_ref().filter(|d| d.tool == Tool::Move)?;
+    let d = app.drag.as_ref().filter(|d| d.tool == Tool::Move && !d.pick_box && d.sel_move.is_none())?;
     let end = d.points.last().map_or(d.start, |p| [p[0], p[1]]);
     let dx = (end[0] - d.start[0]).round().clamp(-1e7, 1e7) as i32;
     let dy = (end[1] - d.start[1]).round().clamp(-1e7, 1e7) as i32;
     Some((dx, dy))
+}
+
+/// Do the Move tool and the arrow keys move just the selected pixels? With an area selected on
+/// the one picked layer, if it has pixels to cut.
+pub(crate) fn moves_selected_pixels(app: &PhotocraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.doc.selection.is_some() && st.selected_layers().len() == 1) && app.session.is_enabled("select.float")
+}
+
+/// Is there nothing under document point (x, y) that a drag could move: no layer, or only the
+/// locked Background?
+pub(crate) fn nothing_to_move_at(app: &PhotocraftApp, x: f64, y: f64) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    match photocraft_engine::pick_cmds::layers_at(&st.doc, x.floor() as i32, y.floor() as i32).first() {
+        Some(id) => st.doc.layer(*id).is_some_and(|l| crate::doc_props_ui::is_background(&st.doc, l)),
+        None => true,
+    }
 }
 
 /// The document to show while a Move drag is under way on document `idx`: the moving layers at

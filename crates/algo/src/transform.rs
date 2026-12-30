@@ -123,6 +123,98 @@ fn catmull_rom(t: f64) -> [f64; 4] {
     [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
 }
 
+/// `h` with the box it makes of `r` moved onto whole pixels, when it only scales, moves, mirrors
+/// or turns by quarter turns. `None` for any other map.
+fn snap_box(r: Rect, h: &Homography) -> Option<Homography> {
+    let m = &h.0;
+    let tiny = |v: f64| (v / m[8]).abs() < 1e-9;
+    let square = (tiny(m[1]) && tiny(m[3])) || (tiny(m[0]) && tiny(m[4]));
+    if !(square && tiny(m[6]) && tiny(m[7])) {
+        return None;
+    }
+    let from = [f64::from(r.x0), f64::from(r.y0), f64::from(r.x1), f64::from(r.y1)];
+    let to = [(from[0], from[1]), (from[2], from[1]), (from[2], from[3]), (from[0], from[3])].map(|(x, y)| {
+        let p = h.apply(x, y);
+        // Halves round up; the nudge keeps 22.499999 (meant as 22.5) from going the other way.
+        [(p.0 + 0.5 + 1e-6).floor(), (p.1 + 0.5 + 1e-6).floor()]
+    });
+    let snapped = Homography::rect_to_quad(from, to)?;
+    snapped.inverse().map(|_| snapped)
+}
+
+/// How much of each pixel lies inside a warped rectangle.
+struct Cutter {
+    /// Inward half planes `a·x + b·y + c >= 0`, unit normals.
+    edges: Vec<[f64; 3]>,
+}
+
+impl Cutter {
+    /// `None` when the corners don't make a convex shape (a corner dragged across the others).
+    fn new(q: [(f64, f64); 4]) -> Option<Self> {
+        let bend = |i: usize| {
+            let (p, r, t) = (q[i], q[(i + 1) % 4], q[(i + 2) % 4]);
+            (r.0 - p.0) * (t.1 - r.1) - (r.1 - p.1) * (t.0 - r.0)
+        };
+        let bends = [bend(0), bend(1), bend(2), bend(3)];
+        if !(bends.iter().all(|b| *b >= 0.0) || bends.iter().all(|b| *b <= 0.0)) {
+            return None;
+        }
+        let turn = if bends.iter().sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+        let mut edges = Vec::with_capacity(4);
+        for i in 0..4 {
+            let (p, r) = (q[i], q[(i + 1) % 4]);
+            let (dx, dy) = (r.0 - p.0, r.1 - p.1);
+            let len = dx.hypot(dy);
+            if len > 1e-9 {
+                let (a, b) = (-dy / len * turn, dx / len * turn);
+                edges.push([a, b, -(a * p.0 + b * p.1)]);
+            }
+        }
+        Some(Cutter { edges })
+    }
+
+    /// 0..1 for pixel (`x`, `y`); with `hard`, 0 or 1 by its centre.
+    fn coverage(&self, x: i32, y: i32, hard: bool) -> f64 {
+        let (cx, cy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let mut k = 1.0;
+        for [a, b, c] in &self.edges {
+            let d = a * cx + b * cy + c;
+            if hard {
+                if d < -1e-9 {
+                    return 0.0;
+                }
+                continue;
+            }
+            k *= half_plane(d, a.abs(), b.abs());
+            if k < 1e-6 {
+                return 0.0;
+            }
+        }
+        k
+    }
+}
+
+/// Area of a unit pixel on the inner side of a line `d` from its centre, whose unit normal has
+/// the absolute components `a` and `b`.
+fn half_plane(d: f64, a: f64, b: f64) -> f64 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    let reach = (lo + hi) / 2.0;
+    if d >= reach {
+        return 1.0;
+    }
+    if d <= -reach {
+        return 0.0;
+    }
+    let flat = (hi - lo) / 2.0;
+    if d.abs() <= flat {
+        return 0.5 + d / hi;
+    }
+    // Only a corner triangle is on one side.
+    let t = reach - d.abs();
+    let tri = t * t / (2.0 * lo * hi);
+    if d > 0.0 { 1.0 - tri } else { tri }
+}
+
 /// Warp `src` (its content inside `src_rect`) by `h` (source → destination document space).
 /// The result has the same format as `src`, with alpha added if `src` had none; pixels outside
 /// the warped quad are transparent.
@@ -153,6 +245,12 @@ pub fn warp_surface(src: &Surface, src_rect: Rect, h: &Homography, interp: Inter
         h = h.mul(&Homography([1.0 / f, 0.0, 0.0, 0.0, 1.0 / f, 0.0, 0.0, 0.0, 1.0]));
         src_rect = crate::resample::scaled_rect(src_rect, f, f);
     }
+    // A box that stays a box lands on whole pixels (Photoshop), so its sides stay sharp.
+    if interp != Interp::Nearest
+        && let Some(snapped) = snap_box(src_rect, &h)
+    {
+        h = snapped;
+    }
     let Some(inv) = h.inverse() else { return out };
     // Destination bounds: the warped corners (plus a pixel for filter support).
     let corners = [(src_rect.x0, src_rect.y0), (src_rect.x1, src_rect.y0), (src_rect.x1, src_rect.y1), (src_rect.x0, src_rect.y1)]
@@ -168,6 +266,10 @@ pub fn warp_surface(src: &Surface, src_rect: Rect, h: &Homography, interp: Inter
     let dst = Rect::new(bx0, by0, bx1, by1);
     let n = fmt.channels();
     let a = n - 1;
+    // Like Photoshop, the edge of the content isn't blurred by the filter: the edge pixels are
+    // repeated outwards and the result is cut to the warped rectangle by area. So a square scaled
+    // on whole pixels keeps a hard edge and gets exactly the size asked for.
+    let cut = Cutter::new(corners);
     let tiles: Vec<Rect> = dst.tiles().map(|tc| tc.rect().intersect(&dst)).filter(|r| !r.is_empty()).collect();
     let src_ref: &Surface = src;
     let work = |t: &Rect| -> Option<(Rect, Vec<f32>)> {
@@ -191,11 +293,8 @@ pub fn warp_surface(src: &Surface, src_rect: Rect, h: &Homography, interp: Inter
         }
         let fw = foot.width() as usize;
         let at = |x: i32, y: i32, c: usize| -> f64 {
-            if x < foot.x0 || y < foot.y0 || x >= foot.x1 || y >= foot.y1 {
-                0.0
-            } else {
-                px[((y - foot.y0) as usize * fw + (x - foot.x0) as usize) * n + c] as f64
-            }
+            let (x, y) = (x.clamp(foot.x0, foot.x1 - 1), y.clamp(foot.y0, foot.y1 - 1));
+            px.get(((y - foot.y0) as usize * fw + (x - foot.x0) as usize) * n + c).map_or(0.0, |v| f64::from(*v))
         };
         let w = t.width() as usize;
         let mut outp = vec![0.0f32; w * t.height() as usize * n];
@@ -203,9 +302,14 @@ pub fn warp_surface(src: &Surface, src_rect: Rect, h: &Homography, interp: Inter
         let mut acc = [0.0f64; 8];
         for y in t.y0..t.y1 {
             for x in t.x0..t.x1 {
+                let cover = cut.as_ref().map_or(1.0, |c| c.coverage(x, y, interp == Interp::Nearest));
+                if cover <= 0.0 {
+                    continue;
+                }
                 let (u, v) = inv.apply(x as f64 + 0.5, y as f64 + 0.5);
                 let (u, v) = (u - 0.5, v - 0.5);
-                if u < src_rect.x0 as f64 - 1.0 || v < src_rect.y0 as f64 - 1.0 || u > src_rect.x1 as f64 || v > src_rect.y1 as f64 {
+                let inside = u >= src_rect.x0 as f64 - 0.5 && v >= src_rect.y0 as f64 - 0.5 && u <= src_rect.x1 as f64 - 0.5 && v <= src_rect.y1 as f64 - 0.5;
+                if !u.is_finite() || !v.is_finite() || (cut.is_none() && !inside) {
                     continue;
                 }
                 acc[..n].fill(0.0);
@@ -249,7 +353,7 @@ pub fn warp_surface(src: &Surface, src_rect: Rect, h: &Homography, interp: Inter
                 for c in 0..a {
                     outp[o + c] = (acc[c] / al).clamp(0.0, 1.0) as f32;
                 }
-                outp[o + a] = al as f32;
+                outp[o + a] = (al * cover) as f32;
             }
         }
         any.then_some((*t, outp))
@@ -317,7 +421,8 @@ mod tests {
             Interp::Bicubic,
         );
         let b = up.content_bounds();
-        assert!(b.width() >= 80 && b.width() <= 82 && b.height() >= 40 && b.height() <= 42, "{b:?}");
+        assert_eq!(b, Rect::new(0, 0, 80, 40), "exactly the size asked for, no soft rim");
+        assert_eq!(up.pixel(0, 0)[3], 1.0);
         // 90° rotation about (20, 10): a 40×20 box becomes 20×40.
         let q = [[30.0, -10.0], [30.0, 30.0], [10.0, 30.0], [10.0, -10.0]];
         let rot = warp_surface(&s, r, &Homography::rect_to_quad([0.0, 0.0, 40.0, 20.0], q).unwrap(), Interp::Bilinear);
@@ -325,6 +430,31 @@ mod tests {
         assert!(b.width().abs_diff(20) <= 2 && b.height().abs_diff(40) <= 2, "{b:?}");
         let p = rot.pixel(20, 10);
         assert!((p[0] - 0.2).abs() < 0.01 && p[3] > 0.99, "{p:?}");
+    }
+
+    /// Measured in Photoshop 2026: a 20 px square at (20, 20) on a 60 px canvas, about its centre.
+    #[test]
+    fn a_scaled_box_lands_on_whole_pixels_like_photoshop() {
+        let mut s = rgba();
+        s.fill_rect(Rect::new(20, 20, 40, 40), &[0.0, 1.0, 0.0, 1.0]);
+        for (k, want) in [(2.0, (10, 50)), (1.5, (15, 45)), (1.33, (17, 43)), (0.75, (23, 38))] {
+            let (a, b) = (30.0 - 10.0 * k, 30.0 + 10.0 * k);
+            let h = Homography::rect_to_quad([20.0, 20.0, 40.0, 40.0], [[a, a], [b, a], [b, b], [a, b]]).unwrap();
+            let o = warp_surface(&s, s.content_bounds(), &h, Interp::Bicubic);
+            assert_eq!(o.content_bounds(), Rect::new(want.0, want.0, want.1, want.1), "{k}");
+            assert_eq!(o.pixel(want.0, 30)[3], 1.0, "{k}: full edge");
+        }
+        // Turned by 45 degrees the rim is the covered part of each pixel.
+        let d = 10.0 * 2f64.sqrt();
+        let h = Homography::rect_to_quad([20.0, 20.0, 40.0, 40.0], [[30.0, 30.0 - d], [30.0 + d, 30.0], [30.0, 30.0 + d], [30.0 - d, 30.0]]).unwrap();
+        let o = warp_surface(&s, s.content_bounds(), &h, Interp::Bicubic);
+        let a = o.pixel(16, 30)[3];
+        assert!((a - 0.63).abs() < 0.03, "{a}");
+        assert_eq!(o.pixel(17, 30)[3], 1.0);
+        // A corner dragged across the others still draws, without smearing.
+        let bow = Homography::rect_to_quad([20.0, 20.0, 40.0, 40.0], [[20.0, 20.0], [40.0, 40.0], [40.0, 20.0], [20.0, 41.0]]).unwrap();
+        let b = warp_surface(&s, s.content_bounds(), &bow, Interp::Bicubic).content_bounds();
+        assert!(b.x0 >= 18 && b.x1 <= 42, "{b:?}");
     }
 
     #[test]

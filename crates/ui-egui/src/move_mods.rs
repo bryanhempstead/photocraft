@@ -77,14 +77,14 @@ fn past_len(app: &PhotocraftApp) -> Option<usize> {
 }
 
 fn moving(app: &PhotocraftApp) -> bool {
-    app.drag.as_ref().is_some_and(|d| d.tool == Tool::Move)
+    app.drag.as_ref().is_some_and(|d| d.tool == Tool::Move && !d.pick_box)
 }
 
 /// Duplicates the selected layers (the copies become the selection), remembering the history
 /// length before so [`fold_history`] can merge the copy and the move into one step.
 fn duplicate(app: &mut PhotocraftApp) -> Option<usize> {
     let before = past_len(app)?;
-    match app.run("layer.duplicate", json!({})) {
+    match app.run("layer.duplicate", json!({"inPlace": true})) {
         Ok(_) => Some(before),
         Err(e) => {
             app.ui.status = e;
@@ -194,7 +194,8 @@ pub fn nudge(app: &mut PhotocraftApp, dx: f64, dy: f64, duplicate_first: bool) {
         return;
     }
     let from = if duplicate_first { duplicate(app) } else { None };
-    if let Err(e) = app.run("layer.translate", json!({"dx": dx, "dy": dy})) {
+    let cmd = if !duplicate_first && crate::move_ui::moves_selected_pixels(app) { "select.float" } else { "layer.translate" };
+    if let Err(e) = app.run(cmd, json!({"dx": dx, "dy": dy})) {
         app.ui.status = e;
     }
     if let Some(from) = from {

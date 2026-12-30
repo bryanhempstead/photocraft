@@ -366,11 +366,15 @@ pub struct View {
     /// Document size this view last showed; a change (Image/Canvas Size, crop) re-centres it.
     #[serde(default)]
     pub doc_size: [u32; 2],
+    /// [`photocraft_doc::Document::origin`] this view last showed: a canvas that grew to the left
+    /// or the top around its artboards moves the view along, so nothing jumps on screen.
+    #[serde(default)]
+    pub doc_origin: [i32; 2],
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { zoom: 1.0, center: [0.0, 0.0], fit_pending: true, doc_size: [0, 0] }
+        Self { zoom: 1.0, center: [0.0, 0.0], fit_pending: true, doc_size: [0, 0], doc_origin: [0, 0] }
     }
 }
 
@@ -610,6 +614,9 @@ impl TransformMode {
 pub struct TransformSession {
     pub session: u64,
     pub layer: u64,
+    /// Every layer the box transforms: the picked ones and their linked layers.
+    #[serde(default)]
+    pub layers: Vec<u64>,
     pub rect: [f64; 4],
     /// Corners clockwise from top-left (document px).
     pub quad: [[f64; 2]; 4],

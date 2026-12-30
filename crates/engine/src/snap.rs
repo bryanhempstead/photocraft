@@ -89,7 +89,7 @@ pub fn layer_rect(doc: &Document, id: LayerId) -> Option<[f64; 4]> {
 }
 
 fn rect_of(doc: &Document, l: &photocraft_doc::Layer) -> Option<[f64; 4]> {
-    if l.is_group() || (matches!(l.content, LayerContent::Adjustment(_)) && l.mask.is_none()) {
+    if (l.is_group() && l.artboard().is_none()) || (matches!(l.content, LayerContent::Adjustment(_)) && l.mask.is_none()) {
         return None;
     }
     let b = crate::transform_cmds::transform_bounds(doc, l);

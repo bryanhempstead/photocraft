@@ -240,9 +240,9 @@ fn modify(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
     let at_bounds = op == "border" || b(p, "applyAtCanvasBounds", false);
     let (area, m) = current_mask(&s.active().ok_or(EngineError::NoDocument)?.doc);
     let (w, h) = (area.width() as usize, area.height() as usize);
-    // Feather reaches 3σ = 1.5 r; the others reach r. A margin past that keeps the canvas edge out of
+    // Feather reaches 3σ = 3 r; the others reach r. A margin past that keeps the canvas edge out of
     // reach. A selection clear of the canvas edge needs none: both readings agree there.
-    let reach = if op == "feather" { r * 1.5 } else { r };
+    let reach = if op == "feather" { r * 3.0 } else { r };
     let pad = if touches_edge(&m, w, h) { reach.ceil() as usize + 2 } else { 0 };
     let grown = |n: usize| pad.checked_mul(2).and_then(|p| n.checked_add(p));
     let (Some(pw), Some(ph)) = (grown(w), grown(h)) else {
@@ -314,22 +314,21 @@ fn crop_mask(m: &[f32], pw: usize, pad: usize, w: usize, h: usize) -> Vec<f32> {
 /// Grow (contiguous) / Similar (anywhere): pixels whose colour lies within
 /// the selected pixels' colour range widened by the tolerance.
 fn grow_similar(s: &mut Session, p: &Value, contiguous: bool) -> Result<Value> {
-    let tol = f(p, "tolerance", 32.0) / 255.0;
+    let tol = f(p, "tolerance", 32.0) as i32;
     let (area, px) = sample_pixels(s, b(p, "sampleAllLayers", false))?;
     let (_, m) = current_mask(&s.active().ok_or(EngineError::NoDocument)?.doc);
-    let (mut lo, mut hi) = ([f32::MAX; 4], [f32::MIN; 4]);
-    for (q, v) in px.iter().zip(&m) {
-        if *v >= 0.5 {
-            for c in 0..4 {
-                lo[c] = lo[c].min(q[c]);
-                hi[c] = hi[c].max(q[c]);
-            }
-        }
+    let byte = |q: &[f32; 4]| q.map(|v| (v * 255.0).round() as u8);
+    // Like the Magic Wand on the selection's average color (measured in Photoshop).
+    let (mut sum, mut n) = ([0.0f64; 4], 0.0f64);
+    for (q, _) in px.iter().zip(&m).filter(|(_, v)| **v >= 0.5) {
+        sum.iter_mut().zip(byte(q)).for_each(|(s, v)| *s += f64::from(v));
+        n += 1.0;
     }
-    if lo[0] > hi[0] {
+    if n == 0.0 {
         return Err(EngineError::Other("selection is empty".into()));
     }
-    let inside = |q: &[f32; 4]| (0..4).all(|c| q[c] >= lo[c] - tol - 1e-6 && q[c] <= hi[c] + tol + 1e-6);
+    let mean = sel::wand_features(sum.map(|s| (s / n).round() as u8));
+    let inside = |q: &[f32; 4]| sel::wand_distance(byte(q), &mean) <= tol;
     let (w, h) = (area.width() as usize, area.height() as usize);
     let mut out: Vec<f32> = m.iter().map(|v| if *v >= 0.5 { 1.0 } else { 0.0 }).collect();
     if contiguous {

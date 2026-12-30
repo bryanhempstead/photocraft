@@ -21,15 +21,40 @@ fn bad(msg: impl Into<String>) -> EngineError {
 /// Document-space bounds a transform of `layer` starts from (what Free Transform frames).
 /// Content scans are cached per tile: snapping asks for every layer's bounds per Move drag.
 pub fn transform_bounds(doc: &Document, layer: &Layer) -> Rect {
-    let content = match &layer.content {
-        LayerContent::Group(g) => g.children.iter().map(|l| transform_bounds(doc, l)).fold(Rect::EMPTY, |a, b| a.union(&b)),
-        _ => layer.surface().map_or(Rect::EMPTY, photocraft_compose::bounds::content_bounds),
-    };
-    let content =
-        if content.is_empty() { layer.mask.as_ref().map_or(Rect::EMPTY, |m| photocraft_compose::bounds::content_bounds(&m.surface)) } else { content };
+    let content = whole_bounds(layer);
     match &doc.selection {
         Some(sel) if !layer.is_group() => content.intersect(&sel.content_bounds()),
         _ => content,
+    }
+}
+
+/// [`transform_bounds`] whatever is selected; an artboard is framed by its board.
+fn whole_bounds(layer: &Layer) -> Rect {
+    if let Some(board) = layer.artboard() {
+        return board.rect;
+    }
+    let content = match &layer.content {
+        LayerContent::Group(g) => g.children.iter().map(whole_bounds).fold(Rect::EMPTY, |a, b| a.union(&b)),
+        _ => layer.surface().map_or(Rect::EMPTY, photocraft_compose::bounds::content_bounds),
+    };
+    if content.is_empty() { layer.mask.as_ref().map_or(Rect::EMPTY, |m| photocraft_compose::bounds::content_bounds(&m.surface)) } else { content }
+}
+
+/// The layers Free Transform changes together when `roots` are picked in the Layers panel: them
+/// and their linked layers. The selected pixels of a single layer transform alone.
+pub fn transform_targets(doc: &Document, roots: &[LayerId]) -> Vec<LayerId> {
+    match roots {
+        [one] if doc.selection.is_some() && !doc.layer(*one).is_some_and(Layer::is_group) => vec![*one],
+        _ => crate::layer_multi_cmds::move_targets(doc, roots),
+    }
+}
+
+/// The box around everything `ids` ([`transform_targets`]) transform. Several layers transform
+/// whole, whatever is selected, as in Photoshop.
+pub fn targets_frame(doc: &Document, ids: &[LayerId]) -> Rect {
+    match ids {
+        [one] => doc.layer(*one).map_or(Rect::EMPTY, |l| transform_bounds(doc, l)),
+        _ => ids.iter().filter_map(|id| doc.layer(*id)).map(whole_bounds).fold(Rect::EMPTY, |a, b| a.union(&b)),
     }
 }
 
@@ -185,6 +210,20 @@ pub(crate) fn transform_layer(doc_sel: Option<&Surface>, group: Locks, l: &mut L
             for c in g.children.iter_mut() {
                 transform_layer(None, locks, c, h, affine, interp)?;
             }
+            // A board scales with its layers; it can't lean, so a rotated one keeps its place.
+            if let Some(board) = g.artboard.as_mut()
+                && let Some(Affine { m: [a, b, c, d, e, f] }) = affine
+                && b.abs() < 1e-9
+                && c.abs() < 1e-9
+            {
+                let r = board.rect;
+                let (x0, x1) = (a * f64::from(r.x0) + e, a * f64::from(r.x1) + e);
+                let (y0, y1) = (d * f64::from(r.y0) + f, d * f64::from(r.y1) + f);
+                let new = Rect::new(x0.min(x1).round() as i32, y0.min(y1).round() as i32, x0.max(x1).round() as i32, y0.max(y1).round() as i32);
+                if !new.is_empty() {
+                    board.rect = new;
+                }
+            }
         }
         LayerContent::Text(t) => {
             let Some(a) = affine else {
@@ -337,17 +376,19 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(id), false) => Some(id),
         (None, false) => return Err(EngineError::Other("no active layer".into())),
     };
+    let ids = match (id, p.get("layers").and_then(Value::as_array)) {
+        (None, _) => Vec::new(),
+        (_, Some(list)) => transform_targets(&st.doc, &list.iter().filter_map(Value::as_u64).map(LayerId).collect::<Vec<_>>()),
+        (Some(id), None) if p.get("layer").is_some_and(|l| !l.is_null()) => transform_targets(&st.doc, &[id]),
+        _ => transform_targets(&st.doc, &crate::layer_multi_cmds::selected(s)),
+    };
     let rect = match p.get("rect").and_then(Value::as_array) {
         Some(r) if r.len() == 4 => {
             let v: Vec<f64> = r.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
             [v[0], v[1], v[2], v[3]]
         }
         _ => {
-            let b = match (lone, id) {
-                (Some(surf), _) => target_bounds(&st.doc, surf),
-                (None, Some(id)) => transform_bounds(&st.doc, st.doc.layer(id).ok_or(EngineError::NoLayer(id))?),
-                (None, None) => Rect::EMPTY,
-            };
+            let b = lone.map_or_else(|| targets_frame(&st.doc, &ids), |surf| target_bounds(&st.doc, surf));
             if b.is_empty() {
                 return Err(EngineError::Other("nothing to transform".into()));
             }
@@ -388,22 +429,28 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok(());
         }
-        let id = id.ok_or_else(|| EngineError::Other("no active layer".into()))?;
+        let Some(&first) = ids.first() else { return Err(id.map_or(EngineError::Other("no active layer".into()), EngineError::NoLayer)) };
         let before = doc.clone();
-        let is_group = doc.layer(id).is_some_and(Layer::is_group);
-        let group = group_locks(doc, id);
-        let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
-        transform_layer(if is_group { None } else { sel.as_ref() }, group, l, &h, affine, interp)?;
+        let whole = ids.len() > 1 || doc.layer(first).is_some_and(Layer::is_group);
+        for &id in &ids {
+            let group = group_locks(doc, id);
+            let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+            transform_layer(if whole { None } else { sel.as_ref() }, group, l, &h, affine, interp)?;
+        }
         // Type layers re-render from their new transform.
         let snapshot = doc.clone();
-        if let Some(l) = doc.layer_mut(id) {
-            refresh_text(&snapshot, l);
+        for &id in &ids {
+            if let Some(l) = doc.layer_mut(id) {
+                refresh_text(&snapshot, l);
+            }
         }
-        // The selection outline moves with the pixels.
-        if let Some(sel) = &doc.selection {
+        // The selection outline moves with the pixels; layers transformed whole drop it.
+        if let Some(sel) = doc.selection.as_ref().filter(|_| !whole) {
             doc.selection = Some(warp_gray(sel, &h, Interp::Bilinear)).filter(|s| !s.content_bounds().is_empty());
         } else {
-            crate::nest::auto_nest(&before, doc, &[id]);
+            doc.selection = None;
+            crate::nest::auto_nest(&before, doc, &ids);
+            crate::artboard_cmds::fit_canvas(doc, &ids)?;
         }
         Ok(())
     })?;
@@ -416,7 +463,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Free Transform",
         menu: &[],
         shortcut: None,
-        params: r##"{"layer":id?,"rect":[x0,y0,x1,y1]? (source frame; default = layer content ∩ selection),"quad":[[x,y]×4]? (where the frame's corners go, clockwise from top-left),"matrix":[a,b,c,d,e,f]? (affine alternative),"interpolation":"bicubic|bilinear|nearest"="bicubic","target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target (an unlinked mask, an alpha channel or the Quick Mask transforms alone; a linked mask moves with its layer)}"##,
+        params: r##"{"layer":id? (just this one),"layers":[id…]?=the selected layers (transformed together, with their linked layers),"rect":[x0,y0,x1,y1]? (source frame; default = layer content ∩ selection),"quad":[[x,y]×4]? (where the frame's corners go, clockwise from top-left),"matrix":[a,b,c,d,e,f]? (affine alternative),"interpolation":"bicubic|bilinear|nearest"="bicubic","target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target (an unlinked mask, an alpha channel or the Quick Mask transforms alone; a linked mask moves with its layer)}"##,
         enabled: has_layer,
         journal: true,
         run: transform,
@@ -466,6 +513,45 @@ mod tests {
         let b = active_bounds(&s);
         assert!(b.x0 <= 46 && b.x1 >= 74, "{b:?}");
         assert!(s.execute("edit.transform", json!({"quad": [[0, 0], [0, 0], [0, 0], [0, 0]]})).is_err());
+    }
+
+    #[test]
+    fn picked_layers_transform_together_about_their_shared_box() {
+        let mut s = session();
+        let a = s.active().unwrap().active_layer.unwrap();
+        s.execute("layer.new.layer", json!({})).unwrap();
+        let b = s.active().unwrap().active_layer.unwrap();
+        s.edit("paint", |doc, _| {
+            doc.layer_mut(b).unwrap().surface_mut().unwrap().fill_rect(Rect::new(50, 40, 70, 50), &[0.0, 0.0, 1.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("layer.select", json!({"layer": a.0, "mode": "add"})).unwrap();
+        // A selection doesn't limit several layers: they transform whole and it goes away.
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+        let r = s.execute("edit.transform", json!({"matrix": [0.5, 0, 0, 0.5, 0, 0]})).unwrap();
+        assert_eq!(r["rect"], json!([10.0, 10.0, 70.0, 50.0]));
+        let at = |s: &Session, id| s.active().unwrap().doc.layer(id).unwrap().surface().unwrap().content_bounds();
+        assert_eq!((at(&s, a), at(&s, b)), (Rect::new(5, 5, 15, 10), Rect::new(25, 20, 35, 25)));
+        assert!(s.active().unwrap().doc.selection.is_none());
+        s.undo();
+        assert_eq!((at(&s, a), at(&s, b)), (Rect::new(10, 10, 30, 20), Rect::new(50, 40, 70, 50)), "one step");
+        // Flips and quarter turns go about the shared box too.
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("edit.transform.flipHorizontal", json!({})).unwrap();
+        assert_eq!((at(&s, a), at(&s, b)), (Rect::new(50, 10, 70, 20), Rect::new(10, 40, 30, 50)));
+    }
+
+    #[test]
+    fn an_artboard_scales_with_its_layers() {
+        let mut s = session();
+        let a = s.active().unwrap().active_layer.unwrap();
+        let board = s.execute("layer.new.artboard", json!({"rect": [0, 0, 40, 40]})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layer": board})).unwrap();
+        s.execute("edit.transform", json!({"matrix": [0.5, 0, 0, 0.5, 10, 10]})).unwrap();
+        let d = &s.active().unwrap().doc;
+        assert_eq!(d.layer(LayerId(board)).unwrap().artboard().unwrap().rect, Rect::new(10, 10, 30, 30));
+        assert_eq!(d.layer(a).unwrap().surface().unwrap().content_bounds(), Rect::new(15, 15, 25, 20));
     }
 
     #[test]

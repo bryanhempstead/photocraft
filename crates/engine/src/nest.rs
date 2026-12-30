@@ -3,7 +3,7 @@
 //! every board takes it out. Lock › "Prevent auto-nesting" on the layer, one of its groups or
 //! its board keeps it where it is.
 
-use photocraft_doc::{Document, Layer, LayerContent, LayerId};
+use photocraft_doc::{Document, Layer, LayerId};
 use photocraft_geom::Rect;
 use serde_json::Value;
 
@@ -23,7 +23,8 @@ fn holds(r: &Rect, (x, y): (f64, f64)) -> bool {
 }
 
 /// The artboard something covering `r` lies on: the one under its centre, else the one it is in
-/// (`current`) while it still touches it, else the one it covers most. `None`: off every board.
+/// (`current`) while it still touches it, else the one it covers most, when more than a tenth of it
+/// lies there (Photoshop: 10 of 100 px stays loose, 12 joins). `None`: off every board.
 pub fn board_for(doc: &Document, r: &Rect, current: Option<LayerId>) -> Option<LayerId> {
     let boards = doc.artboards();
     let c = center(r);
@@ -41,45 +42,78 @@ pub fn board_for(doc: &Document, r: &Rect, current: Option<LayerId>) -> Option<L
     {
         return Some(id);
     }
-    boards.iter().map(|b| (overlap(&b.2.rect, r), b.0)).filter(|b| b.0 > 0).max_by_key(|b| b.0).map(|b| b.1)
+    let tenth = overlap(r, r) / 10;
+    boards.iter().map(|b| (overlap(&b.2.rect, r), b.0)).filter(|b| b.0 > tenth).max_by_key(|b| b.0).map(|b| b.1)
+}
+
+/// The layers beside `id` and its place among them.
+fn siblings(doc: &Document, id: LayerId) -> Option<(&[Layer], usize, usize)> {
+    let path = doc.path_of(id)?;
+    let (&at, parent) = path.split_last()?;
+    let sib = if parent.is_empty() { doc.layers.as_slice() } else { doc.layer_at(parent)?.children()? };
+    Some((sib, at, path.len()))
+}
+
+/// `id` and the layers clipped to it, bottom to top.
+pub(crate) fn clip_run(doc: &Document, id: LayerId) -> Vec<LayerId> {
+    let Some((sib, at, _)) = siblings(doc, id) else { return vec![id] };
+    let clipped = sib.get(at + 1..).unwrap_or_default().iter().take_while(|l| l.clipped);
+    std::iter::once(id).chain(clipped.map(|l| l.id)).collect()
+}
+
+/// The layer `id` is clipped to.
+fn clip_base(doc: &Document, id: LayerId) -> Option<LayerId> {
+    let (sib, at, _) = siblings(doc, id)?;
+    if !sib.get(at)?.clipped {
+        return None;
+    }
+    sib.get(..at)?.iter().rev().find(|l| !l.clipped).map(|l| l.id)
+}
+
+/// After layers were reordered, grouped or deleted: a clipped layer whose base is no longer the one
+/// it had is released, and a layer in `moved` that landed inside a clipping group joins it
+/// (Photoshop).
+pub(crate) fn settle_clips(before: &Document, doc: &mut Document, moved: &[LayerId]) {
+    let clipped: Vec<LayerId> = doc.walk().iter().filter(|(_, _, l)| l.clipped).map(|(_, _, l)| l.id).collect();
+    let joins: Vec<LayerId> = moved
+        .iter()
+        .copied()
+        .filter(|id| {
+            let Some((sib, at, _)) = siblings(doc, *id) else { return false };
+            let above = sib.get(at + 1..).unwrap_or_default().iter().find(|l| !moved.contains(&l.id));
+            above.is_some_and(|l| l.clipped && clip_base(before, l.id).is_some_and(|b| sib.iter().take(at).any(|s| s.id == b)))
+        })
+        .collect();
+    for id in &joins {
+        if let Some(l) = doc.layer_mut(*id) {
+            l.clipped = true;
+        }
+    }
+    let lost: Vec<LayerId> =
+        clipped.into_iter().filter(|id| before.layer(*id).is_some_and(|l| l.clipped) && clip_base(before, *id) != clip_base(doc, *id)).collect();
+    for id in lost {
+        if let Some(l) = doc.layer_mut(id) {
+            l.clipped = false;
+        }
+    }
 }
 
 /// Where `id` belongs now, when that isn't where it is.
-fn destination(before: &Document, doc: &Document, roots: &[LayerId], id: LayerId) -> Option<Option<LayerId>> {
+fn destination(before: &Document, doc: &Document, id: LayerId) -> Option<Option<LayerId>> {
     let l = doc.layer(id)?;
     if l.artboard().is_some() || doc.effective_locks(id).artboard {
         return None;
     }
-    let path = doc.path_of(id)?;
-    let (&at, parent) = path.split_last()?;
-    let siblings: &[Layer] = if parent.is_empty() {
-        &doc.layers
-    } else {
-        match &doc.layer_at(parent)?.content {
-            LayerContent::Group(g) => &g.children,
-            _ => return None,
-        }
-    };
-    // A clipping group stays together: it changes boards only when all of it moved, by its base.
-    let mut base = at;
-    while base > 0 && siblings.get(base).is_some_and(|l| l.clipped) {
-        base -= 1;
-    }
-    let clipped = siblings.get(base + 1..).unwrap_or_default().iter().take_while(|l| l.clipped).count();
-    let run = siblings.get(base..=base + clipped)?;
-    if !run.iter().all(|l| roots.contains(&l.id)) {
-        return None;
-    }
-    let base = run.first()?;
+    let depth = doc.path_of(id)?.len();
     let current = doc.artboard_of(id);
-    let target = board_for(doc, &layer_bounds(base)?, current);
+    let target = board_for(doc, &layer_bounds(l)?, current);
     if target == current {
         return None;
     }
     // A layer kept in an ordinary group leaves it only when this very change crossed a board edge.
-    if path.len() > 1
+    if depth > 1
         && current.is_none()
-        && let Some(old) = before.layer(base.id).and_then(layer_bounds)
+        && let Some(old) = before.layer(id).and_then(layer_bounds)
         && board_for(before, &old, None) == target
     {
         return None;
@@ -88,31 +122,70 @@ fn destination(before: &Document, doc: &Document, roots: &[LayerId], id: LayerId
 }
 
 /// Put the layers `ids`, just moved or added, in the artboards they lie on now (on top of what is
-/// there). `before` is the document before the change. Returns whether anything changed boards.
+/// there). A layer takes the layers clipped to it along; a clipped layer that left its base's
+/// board is no longer clipped. When boards moved, loose layers they now cover join them.
+/// `before` is the document before the change. Returns whether anything changed boards.
 pub fn auto_nest(before: &Document, doc: &mut Document, ids: &[LayerId]) -> bool {
     if !doc.has_artboards() {
         return false;
     }
     let roots = top_level(doc, ids);
-    let moves: Vec<(LayerId, Option<LayerId>)> = roots.iter().filter_map(|id| Some((*id, destination(before, doc, &roots, *id)?))).collect();
+    // A clipped layer follows its base when that moved too.
+    let moves = roots
+        .iter()
+        .filter(|id| clip_base(doc, **id).is_none_or(|b| !roots.contains(&b)))
+        .filter_map(|id| Some((clip_run(doc, *id), destination(before, doc, *id)?)))
+        .collect();
+    let moved = relocate(doc, moves);
+    settle(before, doc, &roots) || moved
+}
+
+/// After boards moved, were resized or were added: layers a changed board no longer touches leave
+/// it, and loose layers it now covers join it (Photoshop). `skip`: layers already dealt with.
+pub(crate) fn settle(before: &Document, doc: &mut Document, skip: &[LayerId]) -> bool {
+    let rects = |d: &Document| d.artboards().iter().map(|b| (b.0, b.2.rect)).collect::<Vec<_>>();
+    let old = rects(before);
+    let changed: Vec<(LayerId, Rect)> = rects(doc).into_iter().filter(|b| !old.contains(b)).collect();
+    if changed.is_empty() {
+        return false;
+    }
+    let mut moves = Vec::new();
+    for l in &doc.layers {
+        if let Some(rect) = l.artboard().map(|a| a.rect) {
+            let Some(was) = changed.iter().any(|b| b.0 == l.id).then(|| old.iter().find(|b| b.0 == l.id)).flatten() else { continue };
+            for c in l.children().unwrap_or_default().iter().filter(|c| !c.clipped && !skip.contains(&c.id)) {
+                let touched = before.layer(c.id).and_then(layer_bounds).is_some_and(|r| overlap(&was.1, &r) > 0);
+                if let Some(r) = layer_bounds(c).filter(|r| touched && overlap(&rect, r) == 0)
+                    && !doc.effective_locks(c.id).artboard
+                {
+                    moves.push((clip_run(doc, c.id), board_for(doc, &r, None)));
+                }
+            }
+        } else if !l.clipped && !l.locks.artboard && !skip.contains(&l.id) && !crate::extra_cmds::is_background(l) {
+            let on = layer_bounds(l).and_then(|r| board_for(doc, &r, None));
+            if let Some(b) = on.filter(|b| changed.iter().any(|c| c.0 == *b) && !doc.effective_locks(*b).artboard) {
+                moves.push((clip_run(doc, l.id), Some(b)));
+            }
+        }
+    }
+    relocate(doc, moves)
+}
+
+/// Move runs of layers (a layer and what is clipped to it) to the top of a board, or of the
+/// document. Nothing changes when that would nest too deep.
+fn relocate(doc: &mut Document, moves: Vec<(Vec<LayerId>, Option<LayerId>)>) -> bool {
     if moves.is_empty() {
         return false;
     }
     let saved = doc.layers.clone();
-    // Layers leaving the boards land just above the board they were in, in their old order.
-    let mut above: Vec<(LayerId, LayerId)> = Vec::new();
-    for (id, target) in moves {
-        let from = doc.artboard_of(id);
-        let Some(layer) = doc.remove(id) else { continue };
-        if let Some(children) = target.and_then(|b| doc.layer_mut(b)).and_then(Layer::children_mut) {
-            children.push(layer);
-            continue;
-        }
-        let after = from.map(|b| above.iter().rev().find(|a| a.0 == b).map_or(b, |a| a.1));
-        let at = after.and_then(|a| doc.layers.iter().position(|l| l.id == a)).map_or(doc.layers.len(), |i| i + 1);
-        doc.layers.insert(at, layer);
-        if let Some(b) = from {
-            above.push((b, id));
+    for (run, target) in moves {
+        for (i, id) in run.into_iter().enumerate() {
+            let Some(mut layer) = doc.remove(id) else { continue };
+            layer.clipped &= i > 0;
+            match target.and_then(|b| doc.layer_mut(b)).and_then(Layer::children_mut) {
+                Some(children) => children.push(layer),
+                None => doc.layers.push(layer),
+            }
         }
     }
     if doc.max_group_depth() > photocraft_doc::MAX_GROUP_DEPTH {

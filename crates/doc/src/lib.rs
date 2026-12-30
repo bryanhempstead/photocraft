@@ -700,6 +700,9 @@ pub struct Document {
     pub variables: Variables,
     /// Window › Timeline (None until a video timeline is created).
     pub timeline: Option<Timeline>,
+    /// How far the canvas has grown to the left and top to make room for artboards: everything
+    /// was moved right and down by this much, so views can stay on what they were showing.
+    pub origin: [i32; 2],
 }
 
 /// Where a layer lives in the tree: indices from the root down.
@@ -737,6 +740,7 @@ impl Document {
             slices: Slices::default(),
             variables: Variables::default(),
             timeline: None,
+            origin: [0, 0],
         }
     }
 

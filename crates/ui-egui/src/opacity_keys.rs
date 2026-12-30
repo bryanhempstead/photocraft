@@ -113,7 +113,7 @@ fn apply(app: &mut PhotocraftApp, percent: f32, shift: bool) {
                 return;
             }
             let key = if shift { "fill" } else { "opacity" };
-            let _ = app.run("layer.setProps", json!({ "layer": layer.id.0, key: v }));
+            let _ = app.run("layer.setProps", json!({ "layer": layer.id.0, "selected": true, key: v }));
         }
         _ => {}
     }

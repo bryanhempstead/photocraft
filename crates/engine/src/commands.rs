@@ -439,7 +439,10 @@ fn build() -> Vec<CommandSpec> {
         cmd!("layer.new.layer", "Layer…", ["Layer", "New"], Some("Cmd+Shift+N"), r##"{"name":str?}"##, has_doc, |s, p| {
             let id = s.edit("New Layer", |doc, active| {
                 let name = p.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| doc.next_layer_name("Layer"));
+                let before = doc.clone();
                 let id = doc.insert_above(*active, Layer::raster(name, doc.pixel_format()));
+                // Between a clipping base and what is clipped to it: clipped too.
+                crate::nest::settle_clips(&before, doc, &[id]);
                 *active = Some(id);
                 Ok(id)
             })?;
@@ -463,39 +466,38 @@ fn build() -> Vec<CommandSpec> {
             has_layer,
             crate::layer_multi_cmds::group_layers
         ),
-        cmd!("layer.duplicate", "Duplicate Layer…", ["Layer"], None, r##"{"layer":id?} (no layer: every selected layer)"##, has_layer, |s, p| {
-            if crate::layer_multi_cmds::multi(s, p) {
-                return crate::layer_multi_cmds::duplicate_selected(s);
-            }
-            let id = layer_param(s, p)?;
-            let nid = s.edit("Duplicate Layer", |doc, active| {
-                let src = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
-                // A copy of the Background layer is an ordinary, unlocked layer (Photoshop).
-                let from_background = src.name == "Background" && src.locks.transparency && doc.layers.first().is_some_and(|b| b.id == id);
-                let mut dup = src.duplicate();
-                dup.name = doc.copy_name(&dup.name);
-                if from_background {
-                    dup.locks = Default::default();
+        cmd!(
+            "layer.duplicate",
+            "Duplicate Layer…",
+            ["Layer"],
+            None,
+            r##"{"layer":id?,"inPlace":bool=false (an artboard's copy exactly over it, not beside it)} (no layer: every selected layer)"##,
+            has_layer,
+            |s, p| {
+                let beside = !p.get("inPlace").and_then(Value::as_bool).unwrap_or(false);
+                if crate::layer_multi_cmds::multi(s, p) {
+                    return crate::layer_multi_cmds::duplicate_selected(s, beside);
                 }
-                let nid = doc.insert_above(Some(id), dup);
-                *active = Some(nid);
-                Ok(nid)
-            })?;
-            Ok(json!({ "layer": nid.0 }))
-        }),
+                let id = layer_param(s, p)?;
+                let nid = s.edit("Duplicate Layer", |doc, active| {
+                    let src = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+                    // A copy of the Background layer is an ordinary, unlocked layer (Photoshop).
+                    let from_background = src.name == "Background" && src.locks.transparency && doc.layers.first().is_some_and(|b| b.id == id);
+                    let mut dup = src.duplicate();
+                    dup.name = doc.copy_name(&dup.name);
+                    if from_background {
+                        dup.locks = Default::default();
+                    }
+                    let nid = if beside { crate::artboard_cmds::insert_copy(doc, id, dup)? } else { doc.insert_above(Some(id), dup) };
+                    *active = Some(nid);
+                    Ok(nid)
+                })?;
+                Ok(json!({ "layer": nid.0 }))
+            }
+        ),
         cmd!("layer.delete", "Delete Layer", ["Layer", "Delete"], None, r##"{"layer":id?} (no layer: every selected layer)"##, has_layer, |s, p| {
-            if crate::layer_multi_cmds::multi(s, p) {
-                return crate::layer_multi_cmds::delete_selected(s);
-            }
-            let id = layer_param(s, p)?;
-            s.edit("Delete Layer", |doc, active| {
-                doc.remove(id).ok_or(EngineError::NoLayer(id))?;
-                if *active == Some(id) {
-                    *active = doc.top_layer();
-                }
-                Ok(())
-            })?;
-            Ok(Value::Null)
+            let one = if crate::layer_multi_cmds::multi(s, p) { None } else { Some(layer_param(s, p)?) };
+            crate::layer_multi_cmds::delete(s, one)
         }),
         cmd!(
             "layer.select",
@@ -511,95 +513,131 @@ fn build() -> Vec<CommandSpec> {
             "Layer Properties",
             [],
             None,
-            r##"{"layer":id?,"name":str?,"visible":bool?,"opacity":0..1?,"fill":0..1?,"blend":"Multiply|…"?,"clipped":bool?,"locked":bool?,"locks":{"transparency","pixels","position","artboard","all":bool}?,"channels":[bool,…]? (Advanced Blending: which color channels blend, R G B / C M Y K / L a b),"label":"none|red|orange|yellow|green|blue|violet|gray"? (Layers panel color)}"##,
+            r##"{"layer":id?,"selected":bool=false (also the other picked layers, when `layer` is one of them),"name":str?,"visible":bool?,"opacity":0..1?,"fill":0..1?,"blend":"Multiply|…"?,"clipped":bool?,"locked":bool?,"locks":{"transparency","pixels","position","artboard","all":bool}?,"channels":[bool,…]? (Advanced Blending: which color channels blend, R G B / C M Y K / L a b),"label":"none|red|orange|yellow|green|blue|violet|gray"? (Layers panel color)}"##,
             has_layer,
             |s, p| {
                 let id = layer_param(s, p)?;
-                let only_visibility =
-                    p.as_object().is_some_and(|o| o.contains_key("visible") && o.keys().all(|k| matches!(k.as_str(), "layer" | "visible" | "coalesce")));
+                // From the Layers panel's own controls: every picked layer, when this is one of them.
+                let picked = crate::layer_multi_cmds::selected(s);
+                let ids = if p.get("selected").and_then(Value::as_bool) == Some(true) && picked.contains(&id) { picked } else { vec![id] };
+                let only_visibility = p
+                    .as_object()
+                    .is_some_and(|o| o.contains_key("visible") && o.keys().all(|k| matches!(k.as_str(), "layer" | "visible" | "coalesce" | "selected")));
                 let label = if only_visibility { "Layer Visibility" } else { "Layer Properties" };
                 let before = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
                 // Clipping and channel changes reach the layers around it: recomposite everything.
                 let local = p.get("clipped").is_none() && p.get("channels").is_none();
                 s.edit(label, |doc, _| {
-                    let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
-                    if let Some(v) = p.get("name").and_then(Value::as_str) {
-                        l.name = v.to_string();
-                    }
-                    if let Some(v) = p.get("visible").and_then(Value::as_bool) {
-                        l.visible = v;
-                    }
-                    if let Some(v) = p.get("opacity").and_then(Value::as_f64) {
-                        l.opacity = (v as f32).clamp(0.0, 1.0);
-                    }
-                    if let Some(v) = p.get("fill").and_then(Value::as_f64) {
-                        l.fill_opacity = (v as f32).clamp(0.0, 1.0);
-                    }
-                    if let Some(v) = p.get("blend").and_then(Value::as_str) {
-                        l.blend = blend_from_str(v).ok_or_else(|| bad("layer.setProps", format!("unknown blend mode `{v}`")))?;
-                    }
-                    if let Some(v) = p.get("clipped").and_then(Value::as_bool) {
-                        l.clipped = v;
-                    }
-                    if let Some(v) = p.get("label").and_then(Value::as_str) {
-                        l.label = label_from_str(v).ok_or_else(|| bad("layer.setProps", format!("unknown label color `{v}`")))?;
-                    }
-                    if let Some(v) = p.get("locked").and_then(Value::as_bool) {
-                        l.locks.all = v;
-                    }
-                    if let Some(Value::Array(ch)) = p.get("channels") {
-                        // Blending Options › Advanced Blending › Channels: unchecked = left out.
-                        l.excluded_channels = ch.iter().take(32).enumerate().filter(|(_, v)| v.as_bool() == Some(false)).fold(0, |m, (i, _)| m | 1 << i);
-                    }
-                    if let Some(Value::Object(m)) = p.get("locks") {
-                        for (k, v) in m {
-                            let v = v.as_bool().unwrap_or(false);
-                            match k.as_str() {
-                                "transparency" => l.locks.transparency = v,
-                                "pixels" => l.locks.pixels = v,
-                                "position" => l.locks.position = v,
-                                "artboard" => l.locks.artboard = v,
-                                "all" => l.locks.all = v,
-                                other => return Err(bad("layer.setProps", format!("unknown lock `{other}`"))),
+                    for &id in &ids {
+                        let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+                        // The locked Background has no opacity, blending or fill of its own.
+                        if ids.len() > 1 && crate::layer_multi_cmds::is_locked_background(l) {
+                            continue;
+                        }
+                        if let Some(v) = p.get("name").and_then(Value::as_str) {
+                            l.name = v.to_string();
+                        }
+                        if let Some(v) = p.get("visible").and_then(Value::as_bool) {
+                            l.visible = v;
+                        }
+                        if let Some(v) = p.get("opacity").and_then(Value::as_f64) {
+                            l.opacity = (v as f32).clamp(0.0, 1.0);
+                        }
+                        if let Some(v) = p.get("fill").and_then(Value::as_f64) {
+                            l.fill_opacity = (v as f32).clamp(0.0, 1.0);
+                        }
+                        if let Some(v) = p.get("blend").and_then(Value::as_str) {
+                            l.blend = blend_from_str(v).ok_or_else(|| bad("layer.setProps", format!("unknown blend mode `{v}`")))?;
+                        }
+                        if let Some(v) = p.get("clipped").and_then(Value::as_bool) {
+                            l.clipped = v;
+                        }
+                        if let Some(v) = p.get("label").and_then(Value::as_str) {
+                            l.label = label_from_str(v).ok_or_else(|| bad("layer.setProps", format!("unknown label color `{v}`")))?;
+                        }
+                        if let Some(v) = p.get("locked").and_then(Value::as_bool) {
+                            l.locks.all = v;
+                        }
+                        if let Some(Value::Array(ch)) = p.get("channels") {
+                            // Blending Options › Advanced Blending › Channels: unchecked = left out.
+                            l.excluded_channels = ch.iter().take(32).enumerate().filter(|(_, v)| v.as_bool() == Some(false)).fold(0, |m, (i, _)| m | 1 << i);
+                        }
+                        if let Some(Value::Object(m)) = p.get("locks") {
+                            for (k, v) in m {
+                                let v = v.as_bool().unwrap_or(false);
+                                match k.as_str() {
+                                    "transparency" => l.locks.transparency = v,
+                                    "pixels" => l.locks.pixels = v,
+                                    "position" => l.locks.position = v,
+                                    "artboard" => l.locks.artboard = v,
+                                    "all" => l.locks.all = v,
+                                    other => return Err(bad("layer.setProps", format!("unknown lock `{other}`"))),
+                                }
                             }
                         }
                     }
                     Ok(())
                 })?;
                 if local {
-                    crate::layer_multi_cmds::note_damage(s, &before, &[id]);
+                    crate::layer_multi_cmds::note_damage(s, &before, &ids);
                 }
                 Ok(Value::Null)
             }
         ),
-        cmd!("layer.arrange.bringForward", "Bring Forward", ["Layer", "Arrange"], Some("Cmd+]"), r##"{"layer":id?}"##, has_layer, |s, p| arrange(s, p, 1)),
-        cmd!("layer.arrange.sendBackward", "Send Backward", ["Layer", "Arrange"], Some("Cmd+["), r##"{"layer":id?}"##, has_layer, |s, p| arrange(s, p, -1)),
-        cmd!("layer.arrange.bringToFront", "Bring to Front", ["Layer", "Arrange"], Some("Cmd+Shift+]"), r##"{"layer":id?}"##, has_layer, |s, p| arrange(
-            s,
-            p,
-            i32::MAX
-        )),
-        cmd!("layer.arrange.sendToBack", "Send to Back", ["Layer", "Arrange"], Some("Cmd+Shift+["), r##"{"layer":id?}"##, has_layer, |s, p| arrange(
-            s,
-            p,
-            i32::MIN
-        )),
-        cmd!("layer.createClippingMask", "Create Clipping Mask", ["Layer"], Some("Cmd+Alt+G"), r##"{"layer":id?}"##, has_layer, |s, p| {
-            let id = layer_param(s, p)?;
-            s.edit("Create Clipping Mask", |doc, _| {
-                doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?.clipped = true;
-                Ok(())
-            })?;
-            Ok(Value::Null)
-        }),
-        cmd!("layer.releaseClippingMask", "Release Clipping Mask", ["Layer"], None, r##"{"layer":id?}"##, has_layer, |s, p| {
-            let id = layer_param(s, p)?;
-            s.edit("Release Clipping Mask", |doc, _| {
-                doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?.clipped = false;
-                Ok(())
-            })?;
-            Ok(Value::Null)
-        }),
+        cmd!(
+            "layer.arrange.bringForward",
+            "Bring Forward",
+            ["Layer", "Arrange"],
+            Some("Cmd+]"),
+            r##"{"layer":id?} (no layer: every selected layer)"##,
+            has_layer,
+            |s, p| arrange(s, p, 1)
+        ),
+        cmd!(
+            "layer.arrange.sendBackward",
+            "Send Backward",
+            ["Layer", "Arrange"],
+            Some("Cmd+["),
+            r##"{"layer":id?} (no layer: every selected layer)"##,
+            has_layer,
+            |s, p| arrange(s, p, -1)
+        ),
+        cmd!(
+            "layer.arrange.bringToFront",
+            "Bring to Front",
+            ["Layer", "Arrange"],
+            Some("Cmd+Shift+]"),
+            r##"{"layer":id?} (no layer: every selected layer)"##,
+            has_layer,
+            |s, p| arrange(s, p, i32::MAX)
+        ),
+        cmd!(
+            "layer.arrange.sendToBack",
+            "Send to Back",
+            ["Layer", "Arrange"],
+            Some("Cmd+Shift+["),
+            r##"{"layer":id?} (no layer: every selected layer)"##,
+            has_layer,
+            |s, p| arrange(s, p, i32::MIN)
+        ),
+        cmd!(
+            "layer.createClippingMask",
+            "Create Clipping Mask",
+            ["Layer"],
+            Some("Cmd+Alt+G"),
+            r##"{"layer":id?} (no layer: every selected layer)"##,
+            has_layer,
+            |s, p| { crate::layer_multi_cmds::clip(s, p, true) }
+        ),
+        cmd!(
+            "layer.releaseClippingMask",
+            "Release Clipping Mask",
+            ["Layer"],
+            None,
+            r##"{"layer":id?} (no layer: every selected layer; the layers clipped above a released one are released with it)"##,
+            has_layer,
+            |s, p| crate::layer_multi_cmds::clip(s, p, false)
+        ),
         cmd!("layer.layerMask.revealAll", "Reveal All", ["Layer", "Layer Mask"], None, r##"{"layer":id?}"##, has_layer, |s, p| set_mask(
             s,
             p,
@@ -749,6 +787,7 @@ fn build() -> Vec<CommandSpec> {
                 // Moving a group into (or beside) a deeply nested layer can pass the nesting cap.
                 crate::layer_multi_cmds::check_group_depth(doc, "Reorder Layer")?;
                 crate::nest::follow_board(&before, doc, id)?;
+                crate::nest::settle_clips(&before, doc, &[id]);
                 *active = Some(id);
                 Ok(())
             })?;
@@ -1136,24 +1175,75 @@ pub fn adjustment_kind(a: &Adjustment) -> &'static str {
     }
 }
 
+/// Layer › Arrange, on the given layer or every selected one. Several layers gather into one block,
+/// in their order, which then steps past the next layer (or goes to the end). Nowhere further to
+/// go: nothing happens, and no history step is made.
 fn arrange(s: &mut Session, p: &Value, delta: i32) -> Result<Value> {
-    let id = layer_param(s, p)?;
-    s.edit("Arrange", |doc, _| {
-        let steps = match delta {
-            i32::MAX => 10_000,
-            i32::MIN => -10_000,
-            d => d,
-        };
-        let dir = steps.signum();
-        let mut moved = false;
-        for _ in 0..steps.abs() {
-            if !doc.shift(id, dir) {
-                break;
-            }
-            moved = true;
+    let ids = match p.get("layer").and_then(Value::as_u64) {
+        Some(id) => vec![LayerId(id)],
+        None => crate::layer_multi_cmds::selected(s),
+    };
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    let mut out = Document::clone(doc);
+    let mut parents: Vec<Vec<usize>> = Vec::new();
+    for id in crate::layer_multi_cmds::top_level(doc, &ids) {
+        let path = doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
+        let parent = path.split_last().map(|(_, p)| p.to_vec()).unwrap_or_default();
+        if !parents.contains(&parent) {
+            parents.push(parent);
         }
-        if moved { Ok(()) } else { Err(EngineError::Other("layer can't move further".into())) }
-    })?;
+    }
+    if parents.is_empty() {
+        return Err(EngineError::Other("no active layer".into()));
+    }
+    for parent in parents {
+        let id = doc.layer_at(&parent).map(|l| l.id).filter(|_| !parent.is_empty());
+        let list = match id {
+            Some(id) => out.layer_mut(id).and_then(Layer::children_mut).ok_or(EngineError::NoLayer(id))?,
+            None => &mut out.layers,
+        };
+        let picked = |l: &Layer| ids.contains(&l.id);
+        let (Some(low), Some(high)) = (list.iter().position(picked), list.iter().rposition(picked)) else { continue };
+        let unpicked = |upto: usize| list.iter().take(upto).filter(|l| !picked(l)).count();
+        let (low_rest, high_rest) = (unpicked(low), unpicked(high));
+        // The locked Background stays at the bottom.
+        let floor = usize::from(id.is_none() && list.first().is_some_and(|l| !picked(l) && crate::layer_multi_cmds::is_locked_background(l)));
+        // Where the block goes, counted in the layers that stay.
+        let at = match delta {
+            i32::MAX => unpicked(list.len()),
+            i32::MIN => floor,
+            d if d > 0 => (unpicked(high) + 1).min(unpicked(list.len())),
+            _ => unpicked(low).saturating_sub(1).max(floor),
+        };
+        let (block, mut rest): (Vec<Layer>, Vec<Layer>) = std::mem::take(list).into_iter().partition(picked);
+        // Already at the edge of its group: one step further is out of the group. Boards keep theirs.
+        let stuck = (delta == 1 && low_rest == rest.len()) || (delta == -1 && high_rest == 0);
+        let leaves = id.filter(|id| stuck && !rest.is_empty() && doc.layer(*id).is_some_and(|g| g.artboard().is_none()));
+        match leaves {
+            Some(group) => {
+                *list = rest;
+                let up = parent.split_last().map(|(_, p)| p.to_vec()).unwrap_or_default();
+                let outer = match doc.layer_at(&up).map(|l| l.id).filter(|_| !up.is_empty()) {
+                    Some(id) => out.layer_mut(id).and_then(Layer::children_mut).ok_or(EngineError::NoLayer(id))?,
+                    None => &mut out.layers,
+                };
+                let at = outer.iter().position(|l| l.id == group).ok_or(EngineError::NoLayer(group))? + usize::from(delta == 1);
+                outer.splice(at..at, block);
+            }
+            None => {
+                rest.splice(at..at, block);
+                *list = rest;
+            }
+        }
+    }
+    crate::nest::settle_clips(doc, &mut out, &ids);
+    let order = |d: &Document| d.walk().into_iter().map(|(path, _, l)| (path, l.id)).collect::<Vec<_>>();
+    if order(&out) != order(doc) {
+        s.edit("Arrange", |doc, _| {
+            *doc = out;
+            Ok(())
+        })?;
+    }
     Ok(Value::Null)
 }
 

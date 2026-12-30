@@ -1429,7 +1429,7 @@ fn simple_lock_toggle(background: bool, l: &Layer) -> (String, Value) {
     let k = &l.locks;
     let locked = k.transparency || k.pixels || k.position || k.artboard || k.all;
     let locks = if locked { json!({"transparency": false, "pixels": false, "position": false, "artboard": false, "all": false}) } else { json!({"all": true}) };
-    ("layer.setProps".into(), json!({"layer": l.id.0, "locks": locks}))
+    ("layer.setProps".into(), json!({"layer": l.id.0, "selected": true, "locks": locks}))
 }
 
 fn blend_options(groups: bool) -> Vec<(BlendMode, &'static str)> {
@@ -1492,14 +1492,14 @@ fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 let w = ui.available_width() - right;
                 let (chosen, hovered) = widgets::dropdown_hovered(ui, "blend", &mut m, &blend_options(l.is_group()), w.max(100.0));
                 if chosen {
-                    actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "blend": m.label()})));
+                    actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "selected": true, "blend": m.label()})));
                 }
                 // Hovering a mode previews it on the canvas (#970).
                 crate::blend_preview::hover(app, l.id, hovered.filter(|_| !chosen));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut o = l.opacity * 100.0;
                     if widgets::value_field(ui, &mut o, 0.0..=100.0, "%", 66.0).changed() {
-                        actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "opacity": o / 100.0})));
+                        actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "selected": true, "opacity": o / 100.0})));
                     }
                     label(ui, opacity_label);
                 });
@@ -1529,7 +1529,7 @@ fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     ("all", "lock", tl!("Lock all"), lk.all),
                 ] {
                     if icons::button(ui, icon, 20.0, on, tip).clicked() {
-                        actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "locks": { key: !on }})));
+                        actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "selected": true, "locks": { key: !on }})));
                     }
                 }
             }
@@ -1544,7 +1544,7 @@ fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     ui.spacing_mut().item_spacing.x = gap;
                     let mut f = l.fill_opacity * 100.0;
                     if widgets::value_field(ui, &mut f, 0.0..=100.0, "%", 66.0).changed() {
-                        actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "fill": f / 100.0})));
+                        actions.push(("layer.setProps".into(), json!({"layer": l.id.0, "selected": true, "fill": f / 100.0})));
                     }
                     label(ui, fill_label);
                 })
@@ -2310,12 +2310,12 @@ fn layer_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
     let mut o = layer.opacity * 100.0;
     let r = widgets::slider_row(ui, tl!("Opacity"), &mut o, 0.0..=100.0, "%", None);
     if r.drag_stopped() || (r.changed() && !r.dragged()) {
-        let _ = app.run("layer.setProps", json!({"layer": layer.id.0, "opacity": o / 100.0}));
+        let _ = app.run("layer.setProps", json!({"layer": layer.id.0, "selected": true, "opacity": o / 100.0}));
     }
     let mut f = layer.fill_opacity * 100.0;
     let r = widgets::slider_row(ui, tl!("Fill"), &mut f, 0.0..=100.0, "%", None);
     if r.drag_stopped() || (r.changed() && !r.dragged()) {
-        let _ = app.run("layer.setProps", json!({"layer": layer.id.0, "fill": f / 100.0}));
+        let _ = app.run("layer.setProps", json!({"layer": layer.id.0, "selected": true, "fill": f / 100.0}));
     }
 }
 

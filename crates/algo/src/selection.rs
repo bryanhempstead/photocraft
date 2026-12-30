@@ -150,56 +150,17 @@ pub fn combine(old: Option<&Surface>, new: &[f32], area: Rect, mode: SelectionMo
     Some(surface_from_coverage8(&bytes, area))
 }
 
-fn close(a: [f32; 4], b: [f32; 4], tol: f32) -> bool {
-    (0..4).all(|c| (a[c] - b[c]).abs() * 255.0 <= tol + 1e-3)
+/// What the Magic Wand compares of a color, as measured in Photoshop 2026: the channels, and the
+/// halved differences between them (on both sides of a gradient these stop it sooner).
+pub fn wand_features(p: [u8; 4]) -> [i32; 7] {
+    let [r, g, b, a] = p.map(i32::from);
+    let half = |d: i32| 2 * (d >> 1);
+    [r, g, b, a, half(r - g), half(g - b), half(b - r)]
 }
 
-/// Pixels similar to the seed pixel (per-channel difference ≤ `tolerance`
-/// levels, alpha included). `contiguous` limits to the 4-connected region
-/// around the seed. `px` covers `area`.
-pub fn magic_wand(px: &[[f32; 4]], area: Rect, seed: (i32, i32), tolerance: f32, contiguous: bool, anti_alias: bool) -> Vec<f32> {
-    let (w, h) = (area.width() as usize, area.height() as usize);
-    let mut m = vec![0.0f32; w * h];
-    if !area.contains(seed.0, seed.1) {
-        return m;
-    }
-    let si = (seed.1 - area.y0) as usize * w + (seed.0 - area.x0) as usize;
-    let target = px[si];
-    if contiguous {
-        let mut stack = vec![si];
-        m[si] = 1.0;
-        while let Some(i) = stack.pop() {
-            let (x, y) = (i % w, i / w);
-            let mut visit = |j: usize| {
-                if m[j] == 0.0 && close(px[j], target, tolerance) {
-                    m[j] = 1.0;
-                    stack.push(j);
-                }
-            };
-            if x > 0 {
-                visit(i - 1);
-            }
-            if x + 1 < w {
-                visit(i + 1);
-            }
-            if y > 0 {
-                visit(i - w);
-            }
-            if y + 1 < h {
-                visit(i + w);
-            }
-        }
-    } else {
-        for (v, p) in m.iter_mut().zip(px) {
-            if close(*p, target, tolerance) {
-                *v = 1.0;
-            }
-        }
-    }
-    if anti_alias {
-        antialias(&mut m, w, h);
-    }
-    m
+/// How far a color is from `target` ([`wand_features`] of the clicked one), in tolerance levels.
+pub fn wand_distance(p: [u8; 4], target: &[i32; 7]) -> i32 {
+    wand_features(p).iter().zip(target).map(|(a, b)| (a - b).abs()).max().unwrap_or(0)
 }
 
 /// Straight RGBA8 copy of `area` of a surface, read in parallel bands on native.
@@ -243,16 +204,18 @@ impl Region {
 }
 
 /// Magic wand on 8-bit pixels: a scanline flood fill (or a global match) that only allocates a
-/// byte mark per pixel, then anti-aliases just the edges inside the touched bounding box.
-/// Matches [`magic_wand`] for 8-bit sources. `None` if the seed is outside `area`.
+/// byte mark per pixel. Anti-aliasing adds the pixels around the region, each by how close its
+/// color comes: they fade over twice their average distance past the tolerance (at most 255
+/// levels), so a crisp edge stays crisp (Photoshop). `None` if the seed is outside `area`.
 pub fn wand_region(img: &[[u8; 4]], area: Rect, seed: (i32, i32), tolerance: f32, contiguous: bool, anti_alias: bool) -> Option<Region> {
     if !area.contains(seed.0, seed.1) {
         return None;
     }
     let (w, h) = (area.width() as usize, area.height() as usize);
-    let target = img[(seed.1 - area.y0) as usize * w + (seed.0 - area.x0) as usize];
+    let target = wand_features(img[(seed.1 - area.y0) as usize * w + (seed.0 - area.x0) as usize]);
     let tol = (tolerance + 1e-3).floor().max(0.0) as i32;
-    let similar = |p: [u8; 4]| (0..4).all(|c| (p[c] as i32 - target[c] as i32).abs() <= tol);
+    let beyond = |p: [u8; 4]| (wand_distance(p, &target) - tol).max(0);
+    let similar = |p: [u8; 4]| beyond(p) == 0;
     let mut marks = vec![0u8; w * h];
     let (mut bx0, mut by0, mut bx1, mut by1) = (usize::MAX, usize::MAX, 0usize, 0usize);
     if contiguous {
@@ -321,31 +284,26 @@ pub fn wand_region(img: &[[u8; 4]], area: Rect, seed: (i32, i32), tolerance: f32
     let bw = x1 - x0;
     let at = |x: usize, y: usize| marks[y * w + x];
     let mut mask = vec![0u8; bw * (y1 - y0)];
+    // Whether an unmarked pixel touches the region, corners included.
+    let fringe =
+        |x: usize, y: usize| at(x, y) == 0 && (y.saturating_sub(1)..(y + 2).min(h)).any(|ny| (x.saturating_sub(1)..(x + 2).min(w)).any(|nx| at(nx, ny) != 0));
+    let fade = if anti_alias {
+        let sums = crate::photo_util::par_map(y1 - y0, |yy| {
+            let y = y0 + yy;
+            (x0..x1).filter(|x| fringe(*x, y)).fold((0i64, 0i64), |(s, n), x| (s + i64::from(beyond(img[y * w + x])), n + 1))
+        });
+        let (sum, n) = sums.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        (2.0 * sum as f32 / n.max(1) as f32).clamp(1.0, 255.0)
+    } else {
+        1.0
+    };
     let fill_row = |yy: usize, out: &mut [u8]| {
         let y = y0 + yy;
         for (xx, o) in out.iter_mut().enumerate() {
             let x = x0 + xx;
-            let v = at(x, y);
-            *o = v;
-            if !anti_alias {
-                continue;
-            }
-            // Same rule as `antialias`: edge pixels blend with their 3×3 neighbourhood; neighbours
-            // outside the area count as the pixel itself.
-            let mut sum = 0u32;
-            let mut edge = false;
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                    let n = if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 { v } else { at(nx as usize, ny as usize) };
-                    edge |= n != v;
-                    sum += n as u32;
-                }
-            }
-            if edge {
-                let avg = sum as f32 / (9.0 * 255.0);
-                let f = if v > 127 { 0.5 + 0.5 * avg } else { 0.5 * avg };
-                *o = (f * 255.0).round() as u8;
+            *o = at(x, y);
+            if anti_alias && fringe(x, y) {
+                *o = (255.0 * (1.0 - beyond(img[y * w + x]) as f32 / fade)).round().clamp(0.0, 255.0) as u8;
             }
         }
     };
@@ -399,32 +357,6 @@ pub fn combine_region(old: Option<&Surface>, new: Option<&Region>, mode: Selecti
             s.write_region(b, &out);
             s.prune();
             nonempty(s)
-        }
-    }
-}
-
-/// Softens hard mask edges: edge pixels become the 3×3 average.
-fn antialias(m: &mut [f32], w: usize, h: usize) {
-    let src = m.to_vec();
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let mut sum = 0.0;
-            let mut cnt = 0.0;
-            let mut edge = false;
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let (xx, yy) = (x as i32 + dx, y as i32 + dy);
-                    let v = if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 { src[i] } else { src[yy as usize * w + xx as usize] };
-                    edge |= v != src[i];
-                    sum += v;
-                    cnt += 1.0;
-                }
-            }
-            if edge {
-                // Keep selected pixels mostly selected, add a soft fringe.
-                m[i] = if src[i] > 0.5 { 0.5 + 0.5 * sum / cnt } else { 0.5 * sum / cnt };
-            }
         }
     }
 }
@@ -600,8 +532,52 @@ pub fn edt(inside: &[bool], w: usize, h: usize) -> Vec<f32> {
     g
 }
 
-/// Grows the selection by `r` pixels.
+/// `m` with every pixel raised to the largest of its neighbours: the 8 around it, or only the 4
+/// beside it.
+fn grow_one(m: &[f32], w: usize, corners: bool) -> Vec<f32> {
+    let mut out = m.to_vec();
+    let row_at = |y: Option<usize>| y.and_then(|y| m.get(y.checked_mul(w)?..y.checked_add(1)?.checked_mul(w)?)).unwrap_or_default();
+    crate::photo_util::par_rows(&mut out, w, 1, |y, row| {
+        for (r, wide) in [(row_at(Some(y)), true), (row_at(y.checked_sub(1)), corners), (row_at(y.checked_add(1)), corners)] {
+            for (x, v) in row.iter_mut().enumerate() {
+                let near = if wide { r.get(x.saturating_sub(1)..(x + 2).min(r.len())) } else { r.get(x..x + 1) };
+                *v = near.unwrap_or_default().iter().fold(*v, |a, b| a.max(*b));
+            }
+        }
+    });
+    out
+}
+
+/// Every pixel grown into an octagon reaching `r` pixels sideways and about `1.5 r` around the
+/// corner (rounded `up` or down).
+fn grow_octagon(m: &[f32], w: usize, h: usize, r: f32, up: bool) -> Vec<f32> {
+    if w == 0 || m.len() != w.saturating_mul(h) {
+        return m.to_vec();
+    }
+    let r = (r.max(0.0).round() as usize).min(w.max(h));
+    // An octagon is a square grown by a diamond.
+    // ponytail: one pass per pixel of radius; use sliding maxima if huge radii ever feel slow.
+    let square = if up { r.div_ceil(2) } else { r / 2 };
+    let mut out = m.to_vec();
+    for i in 0..r {
+        out = grow_one(&out, w, i < square);
+    }
+    out
+}
+
+/// Select > Modify > Expand, exactly as Photoshop does it (measured for r = 1..25).
 pub fn expand(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
+    grow_octagon(m, w, h, r, true)
+}
+
+/// Select > Modify > Contract: what isn't selected grows, with the corner rounded down (measured).
+pub fn contract(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
+    let inv: Vec<f32> = m.iter().map(|v| 1.0 - v).collect();
+    grow_octagon(&inv, w, h, r, false).into_iter().map(|v| 1.0 - v).collect()
+}
+
+/// Grows the selection by `r` pixels with round corners (strokes).
+pub fn expand_round(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
     let inside: Vec<bool> = m.iter().map(|v| *v >= 0.5).collect();
     let d = edt(&inside, w, h);
     // A pixel whose centre is `d` away from the nearest selected centre is
@@ -609,26 +585,57 @@ pub fn expand(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
     m.iter().zip(d).map(|(v, d)| v.max((r + 1.0 - d).clamp(0.0, 1.0))).collect()
 }
 
-/// Shrinks the selection by `r` pixels.
-pub fn contract(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
+/// Shrinks the selection by `r` pixels with round corners (strokes).
+pub fn contract_round(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
     let inv: Vec<f32> = m.iter().map(|v| 1.0 - v).collect();
-    expand(&inv, w, h, r).into_iter().map(|v| 1.0 - v).collect()
+    expand_round(&inv, w, h, r).into_iter().map(|v| 1.0 - v).collect()
 }
 
-/// A band of width `r` straddling the selection edge.
+/// Steps (sideways and up/down) to the nearest `true` pixel, at most `far`.
+fn steps_to(inside: impl Fn(usize) -> bool, w: usize, h: usize, far: u32) -> Vec<u32> {
+    let mut d: Vec<u32> = (0..w * h).map(|i| if inside(i) { 0 } else { far }).collect();
+    let mut near = |i: usize, j: Option<usize>| {
+        if let Some(v) = j.and_then(|j| d.get(j).copied())
+            && let Some(o) = d.get_mut(i)
+        {
+            *o = (*o).min(v + 1);
+        }
+    };
+    for i in 0..w * h {
+        near(i, i.checked_sub(w));
+        near(i, (i % w > 0).then(|| i - 1));
+    }
+    for i in (0..w * h).rev() {
+        near(i, Some(i + w));
+        near(i, (i % w + 1 < w).then_some(i + 1));
+    }
+    d
+}
+
+/// Select > Modify > Border: full on the selection's edge, fading evenly to nothing `r` steps to
+/// either side. Exactly Photoshop's result for hard-edged selections, whose odd widths peak on
+/// the inner edge pixel alone (measured for r = 1, 4, 7, 10, 20).
 pub fn border(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
-    let outer = expand(m, w, h, r / 2.0);
-    let inner = contract(m, w, h, r / 2.0);
-    outer.iter().zip(inner).map(|(o, i)| (o - i).max(0.0)).collect()
+    if w == 0 || m.len() != w.saturating_mul(h) {
+        return vec![0.0; m.len()];
+    }
+    let r = r.max(1.0).round() as u32;
+    let odd = r % 2;
+    let step = (256.0 / (r + odd) as f32).round();
+    let sel = |i: usize| m.get(i).is_some_and(|v| *v >= 0.5);
+    let far = r.saturating_add(2);
+    let (to_sel, to_out) = (steps_to(sel, w, h, far), steps_to(|i| !sel(i), w, h, far));
+    let fade = |n: u32| if n < r + odd { (255.0 - step * n as f32).max(0.0) / 255.0 } else { 0.0 };
+    to_sel.into_iter().zip(to_out).map(|(o, i)| if i > 0 { fade(i - 1) } else { fade(o.saturating_sub(1) + odd) }).collect()
 }
 
-/// Smooth: removes specks and rounds corners (box average of radius `round(r)`, edges
-/// replicated, then re-thresholded). Parallel and independent of the radius (#211).
+/// Smooth: removes specks and rounds corners: a pixel stays when more than half of the square of
+/// radius `round(r)` around it is selected, as in Photoshop (edges replicated). Parallel and independent of the radius (#211).
 pub fn smooth(m: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
     crate::selection_blur::smooth(m, w, h, r)
 }
 
-/// Feather: Gaussian blur of the mask with sigma = radius / 2 (kernel truncated at 3σ, zero
+/// Feather: Gaussian blur of the mask with sigma = radius, as in Photoshop (kernel truncated at 3σ, zero
 /// beyond the canvas). Parallel, confined to the selection's bounds, and independent of the
 /// radius (#211).
 pub fn feather(m: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
@@ -684,29 +691,49 @@ pub fn polygon(points: &[(f32, f32)], area: Rect, anti_alias: bool) -> Vec<f32> 
 mod tests {
     use super::*;
 
-    fn img(w: usize, h: usize, f: impl Fn(usize, usize) -> [f32; 4]) -> Vec<[f32; 4]> {
-        (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| f(x, y)).collect()
+    fn wand(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 3], seed: (i32, i32), tol: f32, contiguous: bool, aa: bool) -> Vec<u8> {
+        let img: Vec<[u8; 4]> = (0..w * h).map(|i| f(i % w, i / w)).map(|[r, g, b]| [r, g, b, 255]).collect();
+        let area = Rect::new(0, 0, w as i32, h as i32);
+        let r = wand_region(&img, area, seed, tol, contiguous, aa).unwrap();
+        (0..w * h).map(|i| (r.at((i % w) as i32, (i / w) as i32) * 255.0).round() as u8).collect()
     }
 
     #[test]
     fn wand_contiguous_vs_global() {
         // Two separate red squares on white.
-        let px = img(20, 10, |x, _| if (2..6).contains(&x) || (12..16).contains(&x) { [1.0, 0.0, 0.0, 1.0] } else { [1.0; 4] });
-        let a = Rect::new(0, 0, 20, 10);
-        let c = magic_wand(&px, a, (3, 3), 10.0, true, false);
-        assert_eq!(c.iter().filter(|v| **v > 0.0).count(), 40);
-        let g = magic_wand(&px, a, (3, 3), 10.0, false, false);
-        assert_eq!(g.iter().filter(|v| **v > 0.0).count(), 80);
-        let aa = magic_wand(&px, a, (3, 3), 10.0, true, true);
-        assert!(aa[3 * 20 + 6] > 0.0 && aa[3 * 20 + 6] < 1.0);
-        assert!(magic_wand(&px, a, (50, 3), 10.0, true, false).iter().all(|v| *v == 0.0));
+        let px = |x: usize, _: usize| if (2..6).contains(&x) || (12..16).contains(&x) { [255, 0, 0] } else { [255; 3] };
+        let count = |m: Vec<u8>| m.iter().filter(|v| **v > 0).count();
+        assert_eq!(count(wand(20, 10, px, (3, 3), 10.0, true, false)), 40);
+        assert_eq!(count(wand(20, 10, px, (3, 3), 10.0, false, false)), 80);
+        let crisp = wand(20, 10, px, (3, 3), 10.0, true, true);
+        assert!(crisp.iter().all(|v| *v == 255 || *v <= 10), "nothing in between: the edge stays crisp");
+        let blended = |x: usize, y: usize| if x == 6 { [255, 100, 100] } else { px(x, y) };
+        let aa = wand(20, 10, blended, (3, 3), 10.0, true, true);
+        assert!((100..200).contains(&aa[3 * 20 + 6]), "{}", aa[3 * 20 + 6]);
     }
 
+    /// The rule measured in Photoshop 2026: a red-to-blue gradient stops about half the tolerance to each side,
+    /// because red minus blue changes twice as fast as either.
     #[test]
-    fn wand_tolerance() {
-        let px = img(10, 1, |x, _| [x as f32 * 10.0 / 255.0, 0.0, 0.0, 1.0]);
-        let m = magic_wand(&px, Rect::new(0, 0, 10, 1), (0, 0), 25.0, true, false);
-        assert_eq!(m.iter().filter(|v| **v > 0.0).count(), 3);
+    fn wand_tolerance_is_photoshops() {
+        let gray = wand(10, 1, |x, _| [x as u8 * 10; 3], (0, 0), 25.0, true, false);
+        assert_eq!(gray.iter().filter(|v| **v > 0).count(), 3);
+        let row = [
+            [120u8, 120, 134],
+            [121, 120, 133],
+            [122, 120, 132],
+            [124, 120, 130],
+            [125, 120, 129],
+            [126, 120, 128],
+            [128, 120, 127],
+            [129, 120, 125],
+            [130, 120, 124],
+            [131, 120, 123],
+            [132, 120, 122],
+            [134, 120, 120],
+        ];
+        let m = wand(12, 1, |x, _| row[x], (6, 0), 10.0, true, false);
+        assert_eq!(m.iter().map(|v| u8::from(*v > 0)).collect::<Vec<_>>(), [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
     }
 
     #[test]
@@ -786,6 +813,27 @@ mod tests {
         (0..w * h).map(|i| if (5..15).contains(&(i % w)) && (5..15).contains(&(i / w)) { 1.0 } else { 0.0 }).collect()
     }
 
+    /// Read from Photoshop 2026: a 20 px square, each command, one row or corner of the result.
+    #[test]
+    fn modify_draws_what_photoshop_draws() {
+        let (w, h) = (60, 60);
+        let m: Vec<f32> = (0..w * h).map(|i| f32::from(u8::from((20..40).contains(&(i % w)) && (20..40).contains(&(i / w))))).collect();
+        let row =
+            |m: &[f32], y: usize, x: std::ops::Range<usize>| m[y * w + x.start..y * w + x.end].iter().map(|v| (v * 255.0).round() as u8).collect::<Vec<_>>();
+        let first = |m: &[f32], y: usize| (0..w).find(|x| m[y * w + x] > 0.0).unwrap_or(w);
+        let e = expand(&m, w, h, 10.0);
+        assert_eq!((9..16).map(|y| first(&e, y)).collect::<Vec<_>>(), [60, 15, 14, 13, 12, 11, 10]);
+        assert_eq!(row(&border(&m, w, h, 4.0), 30, 15..25), [0, 63, 127, 191, 255, 255, 191, 127, 63, 0]);
+        assert_eq!(row(&border(&m, w, h, 7.0), 30, 12..24), [0, 31, 63, 95, 127, 159, 191, 223, 255, 223, 191, 159]);
+        assert_eq!(row(&border(&m, w, h, 1.0), 30, 18..22), [0, 127, 255, 127]);
+        let s = smooth(&m, w, h, 3.0);
+        assert_eq!((20..24).map(|y| first(&s, y)).collect::<Vec<_>>(), [23, 21, 21, 20]);
+        let f = feather(&m, w, h, 3.0);
+        for (got, want) in row(&f, 30, 12..24).into_iter().zip([0u8, 2, 7, 17, 32, 53, 80, 111, 144, 175, 202, 223]) {
+            assert!(got.abs_diff(want) <= 3, "{got} for {want}");
+        }
+    }
+
     #[test]
     fn expand_contract_border() {
         let m = square(20, 20);
@@ -807,7 +855,7 @@ mod tests {
         let s = smooth(&m, 20, 20, 1.0);
         assert_eq!(s[2 * 20 + 2], 0.0);
         assert_eq!(s[10 * 20 + 10], 1.0);
-        let f = feather(&square(20, 20), 20, 20, 4.0);
+        let f = feather(&square(20, 20), 20, 20, 1.5);
         let edge = f[10 * 20 + 5];
         assert!(edge > 0.3 && edge < 0.8, "{edge}");
         let sum: f32 = f.iter().sum();
@@ -924,31 +972,6 @@ mod tests {
                 [v, v / 2, 255 - v, if x % 11 == 0 { 128 } else { 255 }]
             })
             .collect()
-    }
-
-    #[test]
-    fn wand_region_matches_reference_magic_wand() {
-        let (w, h) = (37, 29);
-        let area = Rect::new(3, -2, 3 + w, -2 + h);
-        let img = blobs(w, h);
-        let f: Vec<[f32; 4]> = img.iter().map(|p| p.map(|v| v as f32 / 255.0)).collect();
-        for (seed, tol, contiguous, aa) in [
-            ((10, 5), 10.0, true, true),
-            ((10, 5), 10.0, true, false),
-            ((20, 20), 40.0, false, true),
-            ((4, -2), 0.0, true, true),
-            ((30, 10), 255.0, true, true),
-        ] {
-            let reference = magic_wand(&f, area, seed, tol, contiguous, aa);
-            let r = wand_region(&img, area, seed, tol, contiguous, aa).unwrap();
-            for y in area.y0..area.y1 {
-                for x in area.x0..area.x1 {
-                    let want = (reference[((y - area.y0) * w + x - area.x0) as usize] * 255.0).round();
-                    assert!((r.at(x, y) * 255.0 - want).abs() <= 1.0, "{seed:?} {tol} {contiguous} {aa} at {x},{y}: {} vs {want}", r.at(x, y) * 255.0);
-                }
-            }
-        }
-        assert!(wand_region(&img, area, (0, 0), 10.0, true, true).is_none());
     }
 
     #[test]

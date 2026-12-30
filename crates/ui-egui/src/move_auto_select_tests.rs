@@ -127,6 +127,31 @@ fn shift_click_adds_the_layer_under_the_pointer() {
 }
 
 #[test]
+fn a_drag_from_nothing_draws_a_box_that_picks_layers() {
+    let (mut app, a, b) = app();
+    drag(&mut app, [2.0, 2.0], [40.0, 40.0], egui::Modifiers::NONE);
+    let st = app.session.active().unwrap();
+    assert!(st.is_layer_selected(a) && st.is_layer_selected(b), "both touched");
+    assert_eq!((bounds(&app, a), bounds(&app, b)), (Rect::new(8, 8, 24, 24), Rect::new(40, 40, 56, 56)), "nothing moved");
+    drag(&mut app, [2.0, 2.0], [10.0, 10.0], egui::Modifiers::NONE);
+    assert_eq!(app.session.active().unwrap().selected_layers(), vec![a]);
+}
+
+#[test]
+fn inside_a_selection_only_the_selected_pixels_move() {
+    let (mut app, a, _) = app();
+    app.session.execute("layer.select", json!({"layer": a.0})).unwrap();
+    app.run("select.rect", json!({"x": 8, "y": 8, "width": 8, "height": 16})).unwrap();
+    drag(&mut app, [10.0, 10.0], [0.0, 20.0], egui::Modifiers::NONE);
+    crate::move_mods::nudge(&mut app, 0.0, 1.0, false);
+    app.run("select.drop", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    let px = |x, y| st.doc.layer(a).unwrap().surface().unwrap().pixel(x, y)[3];
+    assert_eq!((px(10, 10), px(20, 10), px(10, 30), px(10, 28)), (0.0, 1.0, 1.0, 0.0));
+    assert_eq!(st.doc.selection.as_ref().unwrap().content_bounds(), Rect::new(8, 29, 16, 45));
+}
+
+#[test]
 fn every_theme_shows_the_auto_select_toggle() {
     // #1275: the Studio themes' options bar had only a hint for the Move tool, so Auto-Select
     // could not be turned off there.

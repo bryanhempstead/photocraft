@@ -116,7 +116,7 @@ pub fn select(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"selected": selected(s).iter().map(|l| l.0).collect::<Vec<_>>()}))
 }
 
-fn is_locked_background(l: &Layer) -> bool {
+pub(crate) fn is_locked_background(l: &Layer) -> bool {
     l.name == "Background" && l.locks.transparency && matches!(l.content, LayerContent::Raster(_))
 }
 
@@ -259,6 +259,7 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
         let moves: Vec<_> = ids.iter().map(|&id| (id, dx, dy)).collect();
         move_layers(doc, &moves)?;
         crate::nest::auto_nest(&before, doc, &ids);
+        crate::artboard_cmds::fit_canvas(doc, &ids)?;
         Ok(ids)
     })?;
     note_damage(s, &before, &ids);
@@ -643,6 +644,7 @@ pub fn group_layers(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = p.get("name").and_then(Value::as_str).map(str::to_string);
     let gid = s.edit("Group Layers", |doc, active| {
+        let before = doc.clone();
         let ids = top_level(doc, &ids);
         let top = *ids.last().ok_or(EngineError::NoLayer(LayerId(0)))?;
         let name = name.unwrap_or_else(|| doc.next_layer_name("Group"));
@@ -661,6 +663,7 @@ pub fn group_layers(s: &mut Session, p: &Value) -> Result<Value> {
             children.push(doc.remove(*id).ok_or(EngineError::NoLayer(*id))?);
         }
         *doc.layer_mut(gid).and_then(Layer::children_mut).ok_or(EngineError::NoLayer(gid))? = children;
+        crate::nest::settle_clips(&before, doc, &[]);
         check_group_depth(doc, "Group Layers")?;
         *active = Some(gid);
         Ok(gid)
@@ -671,10 +674,12 @@ pub fn group_layers(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn merge_layers(s: &mut Session) -> Result<Value> {
     let sel = selected(s);
-    if sel.len() < 2 {
+    let group = s.active().zip(sel.first()).and_then(|(d, id)| d.doc.layer(*id)).is_some_and(Layer::is_group);
+    if sel.len() < 2 && !group {
         return s.execute("layer.mergeDown", json!({}));
     }
-    let mid = s.edit("Merge Layers", |doc, active| {
+    // One group (or artboard) selected: Merge Group.
+    let mid = s.edit(if sel.len() < 2 { "Merge Group" } else { "Merge Layers" }, |doc, active| {
         let ids = top_level(doc, &sel);
         let top_id = *ids.last().ok_or_else(|| EngineError::Other("Merge Layers needs two or more layers".into()))?;
         let top = doc.layer(top_id).ok_or(EngineError::NoLayer(top_id))?.clone();
@@ -705,40 +710,79 @@ fn merge_layers(s: &mut Session) -> Result<Value> {
     Ok(json!({ "layer": mid.0 }))
 }
 
-/// Delete Layer with several layers selected.
-pub fn delete_selected(s: &mut Session) -> Result<Value> {
-    let sel = selected(s);
-    s.edit("Delete Layers", |doc, active| {
+/// What Photoshop selects once `ids` (bottom to top) are deleted: the nearest layer left below
+/// the lowest of them in the same group, else the nearest above, else the group.
+fn after_delete(doc: &Document, ids: &[LayerId]) -> Option<LayerId> {
+    let path = doc.path_of(*ids.first()?)?;
+    let (&at, parent) = path.split_last()?;
+    let group = if parent.is_empty() { None } else { doc.layer_at(parent) };
+    let siblings = group.map_or(Some(doc.layers.as_slice()), Layer::children)?;
+    let left = |l: &&Layer| !ids.contains(&l.id);
+    let below = siblings.get(..at)?.iter().rev().find(left);
+    // The row above a deleted artboard is the bottom layer of the next one.
+    let above =
+        || siblings.get(at + 1..)?.iter().find(left).map(|l| if l.artboard().is_some() { l.children().and_then(<[Layer]>::first).unwrap_or(l) } else { l });
+    below.or_else(above).or(group.filter(left)).map(|l| l.id)
+}
+
+/// Delete Layer: `layer`, or every selected layer.
+pub fn delete(s: &mut Session, layer: Option<LayerId>) -> Result<Value> {
+    let sel = layer.map_or_else(|| selected(s), |l| vec![l]);
+    let keep: Vec<LayerId> = selected(s).into_iter().filter(|l| !sel.contains(l)).collect();
+    s.edit(if sel.len() > 1 { "Delete Layers" } else { "Delete Layer" }, |doc, active| {
         let ids = top_level(doc, &sel);
-        let below = ids.first().and_then(|id| {
-            let order: Vec<LayerId> = doc.walk().into_iter().map(|(_, _, l)| l.id).collect();
-            let i = order.iter().position(|x| x == id)?;
-            order[..i].iter().rev().find(|x| !sel.contains(x)).copied()
-        });
+        if ids.is_empty() {
+            return Err(EngineError::NoLayer(sel.first().copied().unwrap_or(LayerId(0))));
+        }
+        let next = after_delete(doc, &ids);
+        let before = doc.clone();
         for id in &ids {
             doc.remove(*id).ok_or(EngineError::NoLayer(*id))?;
         }
         if doc.layers.is_empty() {
             return Err(EngineError::Other("a document must keep at least one layer".into()));
         }
-        *active = below.filter(|b| doc.layer(*b).is_some()).or_else(|| doc.top_layer());
+        crate::nest::settle_clips(&before, doc, &[]);
+        if active.is_none_or(|a| doc.layer(a).is_none()) {
+            let kept = keep.last().copied().filter(|k| doc.layer(*k).is_some());
+            *active = kept.or(next).or_else(|| doc.top_layer());
+        }
         Ok(())
     })?;
     Ok(json!({"deleted": sel.len()}))
 }
 
-/// Duplicate Layer with several layers selected: each copy goes above its original and the
-/// copies become the selection.
-pub fn duplicate_selected(s: &mut Session) -> Result<Value> {
+/// Duplicate Layer with several layers selected: the copies go together above the topmost of the
+/// originals in their group (Photoshop) and become the selection.
+pub fn duplicate_selected(s: &mut Session, beside: bool) -> Result<Value> {
     let sel = selected(s);
     let old_active = s.active().and_then(|d| d.active_layer);
     let (copies, active) = s.edit("Duplicate Layers", |doc, active| {
         let mut copies = Vec::new();
         let mut new_active = None;
-        for id in top_level(doc, &sel) {
+        let roots = top_level(doc, &sel);
+        let parent = |doc: &Document, id| doc.path_of(id).and_then(|mut p| p.pop().map(|_| p));
+        // Bottom to top, so the last one of each group is its topmost.
+        let mut tops: Vec<(Option<Vec<usize>>, LayerId)> = Vec::new();
+        for id in &roots {
+            let p = parent(doc, *id);
+            tops.retain(|t| t.0 != p);
+            tops.push((p, *id));
+        }
+        // Found before anything is added: inserting moves the paths.
+        let above: Vec<usize> = roots.iter().map(|id| tops.iter().position(|t| t.0 == parent(doc, *id)).unwrap_or(0)).collect();
+        for (id, t) in roots.into_iter().zip(above) {
             let mut dup = doc.layer(id).ok_or(EngineError::NoLayer(id))?.duplicate();
             dup.name = doc.copy_name(&dup.name);
-            let nid = doc.insert_above(Some(id), dup);
+            let place = tops.get_mut(t).filter(|_| dup.artboard().is_none());
+            let nid = match place {
+                Some(top) => {
+                    top.1 = doc.insert_above(Some(top.1), dup);
+                    top.1
+                }
+                None if beside => crate::artboard_cmds::insert_copy(doc, id, dup)?,
+                None => doc.insert_above(Some(id), dup),
+            };
             if Some(id) == old_active {
                 new_active = Some(nid);
             }
@@ -759,6 +803,30 @@ pub fn set_visible_selected(s: &mut Session, visible: bool) -> Result<Value> {
     s.edit(if visible { "Show Layers" } else { "Hide Layers" }, |doc, _| {
         for id in &sel {
             doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?.visible = visible;
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+/// Create or Release Clipping Mask on the given layer, or on every selected one. Releasing a layer
+/// releases the ones clipped above it too: they were clipped through it (Photoshop).
+pub fn clip(s: &mut Session, p: &Value, on: bool) -> Result<Value> {
+    let ids = match p.get("layer").and_then(Value::as_u64) {
+        Some(id) => vec![LayerId(id)],
+        None => selected(s),
+    };
+    s.edit(if on { "Create Clipping Mask" } else { "Release Clipping Mask" }, |doc, _| {
+        for &id in &ids {
+            if doc.layer(id).is_none() {
+                return Err(EngineError::NoLayer(id));
+            }
+            let run = if on { vec![id] } else { crate::nest::clip_run(doc, id) };
+            for id in run {
+                if let Some(l) = doc.layer_mut(id) {
+                    l.clipped = on;
+                }
+            }
         }
         Ok(())
     })?;
@@ -844,6 +912,56 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Four layers of one square each, `a` at the bottom; `pick` selects by name.
+    fn squares() -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 100, "height": 100, "background": "transparent"})).unwrap();
+        for (i, n) in ["a", "b", "c", "d"].iter().enumerate() {
+            s.execute("layer.new.layer", json!({"name": n})).unwrap();
+            s.execute("select.rect", json!({"x": i * 20, "y": i * 20, "width": 10, "height": 10})).unwrap();
+            s.execute("edit.fill", json!({"contents": "color", "color": "#ff0000"})).unwrap();
+        }
+        s.execute("select.deselect", json!({})).unwrap();
+        s
+    }
+
+    fn pick(s: &mut Session, names: &[&str]) {
+        for (i, n) in names.iter().enumerate() {
+            let id = s.active().unwrap().doc.layers.iter().find(|l| l.name == *n).unwrap().id;
+            s.execute("layer.select", json!({"layer": id.0, "mode": if i == 0 { "replace" } else { "add" }})).unwrap();
+        }
+    }
+
+    fn names(s: &Session) -> String {
+        s.active().unwrap().doc.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Each expected order was read back from Photoshop 2026 (docs/photoshop-side-by-side.md).
+    #[test]
+    fn copies_smart_objects_and_merges_land_where_photoshop_puts_them() {
+        let mut s = squares();
+        pick(&mut s, &["a", "c"]);
+        s.execute("layer.duplicate", json!({})).unwrap();
+        assert_eq!(names(&s), "Layer 1 a b c a copy c copy d");
+        s.undo();
+
+        pick(&mut s, &["a", "c"]);
+        s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+        assert_eq!(names(&s), "Layer 1 b c d");
+        let st = s.active().unwrap();
+        let so = st.doc.layer(st.active_layer.unwrap()).unwrap();
+        assert!(matches!(so.content, LayerContent::Smart(_)) && so.name == "c");
+        assert_eq!(layer_bounds(so), Some(Rect::new(0, 0, 50, 50)), "both layers' pixels");
+        s.undo();
+        assert_eq!(names(&s), "Layer 1 a b c d", "one step");
+
+        pick(&mut s, &["c"]);
+        s.execute("layer.setProps", json!({"visible": false})).unwrap();
+        pick(&mut s, &["d"]);
+        s.execute("layer.mergeVisible", json!({})).unwrap();
+        assert_eq!(names(&s), "c d");
+    }
 
     #[test]
     fn duplicates_are_numbered_not_stacked() {

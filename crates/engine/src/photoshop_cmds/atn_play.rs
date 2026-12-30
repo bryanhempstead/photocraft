@@ -1688,10 +1688,13 @@ mod tests {
         let l = st.doc.layer(st.active_layer.unwrap()).unwrap();
         assert_eq!((l.name.as_str(), l.blend.label()), ("NOISE", "Overlay"));
         assert!((l.opacity - 0.43).abs() < 1e-6);
-        // Move: Previous sends it backward.
+        // Move: Previous sends it backward, but never under the locked Background.
+        play(&mut s, &make_layer).unwrap();
         let mv = step("move", Descriptor::new("move").with("null", rf(vec![ord("Lyr ", "Trgt")])).with("T   ", rf(vec![ord("Lyr ", "Prvs")])));
         play(&mut s, &mv).unwrap();
-        assert_eq!(layer_names(&s), vec!["NOISE", "Background"]);
+        assert_eq!(layer_names(&s), vec!["Background", "frame", "NOISE"]);
+        play(&mut s, &mv).unwrap();
+        assert_eq!(layer_names(&s), vec!["Background", "frame", "NOISE"]);
         // An unknown property in a layer `set` is not guessed at.
         let odd = step(
             "set",

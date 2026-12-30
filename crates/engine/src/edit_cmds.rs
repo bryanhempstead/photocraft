@@ -46,7 +46,11 @@ fn has_pixels(s: &Session) -> std::result::Result<(), String> {
 /// Copy only reads: any layer that shows pixels will do, so a smart object, type or shape layer
 /// copies what it shows (Photoshop).
 fn has_layer_pixels(s: &Session) -> std::result::Result<(), String> {
-    active_layer(s)?.surface().map(|_| ()).ok_or_else(|| "the active layer has no pixels".into())
+    let l = active_layer(s)?;
+    if l.is_group() && s.active().is_some_and(|d| d.doc.selection.is_none()) {
+        return Ok(());
+    }
+    l.surface().map(|_| ()).ok_or_else(|| "the active layer has no pixels".into())
 }
 
 fn has_clip(s: &Session) -> std::result::Result<(), String> {
@@ -107,8 +111,16 @@ fn merged_surface(doc: &Document) -> Surface {
 fn copy(s: &mut Session, merged: bool) -> Result<Value> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let canvas = d.doc.bounds();
+    let whole = !merged && d.doc.selection.is_none();
+    let ids = crate::layer_multi_cmds::top_level(&d.doc, &d.selected_layers());
+    let grouped = whole && ids.iter().any(|id| d.doc.layer(*id).is_some_and(Layer::is_group));
     let clip = if merged {
         lift(&merged_surface(&d.doc), d.doc.selection.as_ref(), canvas)
+    } else if grouped {
+        // A group or artboard: what it shows, for other apps and documents.
+        let mut solo = Document::clone(&d.doc);
+        solo.layers = ids.iter().filter_map(|id| d.doc.layer(*id)).cloned().collect();
+        lift(&merged_surface(&solo), None, canvas)
     } else {
         let id = d.active_layer.ok_or(EngineError::Other("no active layer".into()))?;
         let surf = d.doc.layer(id).and_then(Layer::surface).ok_or(EngineError::Other("the active layer has no pixels".into()))?;
@@ -121,9 +133,8 @@ fn copy(s: &mut Session, merged: bool) -> Result<Value> {
     let mut clip = clip;
     // Nothing selected on the canvas: the layers themselves are copied too (Photoshop), so pasting
     // in this document keeps smart objects, type, masks and styles.
-    if !merged && d.doc.selection.is_none() {
-        let ids = crate::layer_multi_cmds::top_level(&d.doc, &d.selected_layers());
-        let layers: Vec<Layer> = ids.iter().filter_map(|id| d.doc.layer(*id)).filter(|l| l.artboard().is_none()).cloned().collect();
+    if whole {
+        let layers: Vec<Layer> = ids.iter().filter_map(|id| d.doc.layer(*id)).cloned().collect();
         if !layers.iter().any(crate::extra_cmds::is_background) {
             clip.layers = Some((d.doc.id, layers));
         }
@@ -154,10 +165,11 @@ pub(crate) fn clear_area(doc: &mut Document, id: LayerId, area: Rect, sel: Optio
     Ok(())
 }
 
-/// Paste as a new layer. `in_place` keeps the original position (relative to the artboard, when
-/// another board is active); otherwise the pixels are centred on `center` (the view centre from
-/// the UI) or the canvas, unless they already overlap the canvas. With artboards the paste lands on
-/// the board being worked on. Whole layers copied from this document come back as layers.
+/// Paste as a new layer, like Photoshop. `in_place` keeps the original position (relative to the
+/// artboard, when another board is active); otherwise the pixels are centred on the selection if
+/// there is one, else on the artboard being worked on (the part on screen), else on `center` (the
+/// view centre from the UI) or the canvas. Whole layers copied from this document come back as
+/// layers; an artboard goes beside the one it was copied from.
 fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
     let clip = s.clipboard.clone().ok_or(EngineError::Other("the clipboard is empty".into()))?;
     let Some(d) = s.active() else {
@@ -174,15 +186,15 @@ fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
     let view = crate::nest::view_param(p);
     let board = crate::nest::landing(&before, d.active_layer, view);
     let rect_of = |id| before.layer(id).and_then(Layer::artboard).map(|a: &photocraft_doc::Artboard| a.rect);
+    let selected = before.selection.as_ref().map(|m| m.content_bounds()).filter(|r| !in_place && !r.is_empty());
+    let boards = layers.iter().any(|l| l.artboard().is_some());
     let (dx, dy) = match board {
+        _ if boards => (0, 0),
+        _ if selected.is_some() => selected.map_or((0, 0), |r| onto(mid(r))),
         Some((to, _)) if in_place => crate::nest::board_for(&before, &b, None).and_then(rect_of).map_or((0, 0), |from| (to.x0 - from.x0, to.y0 - from.y0)),
         _ if in_place => (0, 0),
         // The view says where the user is looking: its board wins over the bare view centre.
-        Some((to, shown)) if c.is_none() || view.is_some() => {
-            let stays = c.is_none() && !b.intersect(&shown).is_empty() && to.contains(mid(b).0 as i32, mid(b).1 as i32);
-            if stays { (0, 0) } else { onto(mid(shown)) }
-        }
-        _ if c.is_none() && b.intersect(&canvas) == b => (0, 0),
+        Some((_, shown)) if c.is_none() || view.is_some() => onto(mid(shown)),
         _ => onto(c.unwrap_or(mid(canvas))),
     };
     let fmt = before.pixel_format();
@@ -196,7 +208,9 @@ fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
         } else {
             let copy = |src: &Layer| {
                 let mut l = src.duplicate();
-                l.name = doc.copy_name(&src.name);
+                if l.artboard().is_some() {
+                    l.name = doc.copy_name(&src.name);
+                }
                 l.locks = Default::default();
                 crate::commands::translate_layer(&before, &mut l, dx, dy);
                 crate::vector_cmds::translate_vectors(&before, &mut l, f64::from(dx), f64::from(dy));
@@ -211,12 +225,16 @@ fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
         };
         let mut ids = Vec::with_capacity(new.len());
         for l in new {
-            let id = doc.insert_above(*active, l);
+            let id = match layers.iter().find(|s| l.artboard().is_some() && s.artboard() == l.artboard()).map(|s| s.id) {
+                Some(src) if doc.layer(src).is_some() => crate::artboard_cmds::insert_copy(doc, src, l)?,
+                _ => doc.insert_above(active.filter(|_| l.artboard().is_none()), l),
+            };
             *active = Some(id);
             ids.push(id);
         }
         crate::layer_multi_cmds::check_group_depth(doc, "Paste")?;
         crate::nest::auto_nest(&before, doc, &ids);
+        crate::artboard_cmds::fit_canvas(doc, &ids)?;
         doc.selection = None;
         Ok(ids)
     })?;
@@ -249,18 +267,9 @@ fn layer_via(s: &mut Session, cut: bool) -> Result<Value> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let id = active_id(s)?;
     let has_sel = d.doc.selection.is_some();
-    if !has_sel && !cut {
-        // No selection: Layer via Copy duplicates the whole layer (Photoshop).
-        let nid = s.edit("Layer Via Copy", |doc, active| {
-            let src = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
-            let mut dup = src.duplicate();
-            dup.name = doc.copy_name(&src.name);
-            dup.locks = Default::default();
-            let nid = doc.insert_above(Some(id), dup);
-            *active = Some(nid);
-            Ok(nid)
-        })?;
-        return Ok(json!({"layer": nid.0}));
+    if !cut && (!has_sel || crate::layer_multi_cmds::selected(s).len() > 1) {
+        // No selection, or several layers: Layer via Copy duplicates the whole layers (Photoshop).
+        return s.execute("layer.duplicate", json!({}));
     }
     let surf = d.doc.layer(id).and_then(Layer::surface).ok_or(EngineError::Other("the active layer has no pixels".into()))?;
     let clip = lift(surf, d.doc.selection.as_ref(), d.doc.bounds());
@@ -277,6 +286,8 @@ fn layer_via(s: &mut Session, cut: bool) -> Result<Value> {
         *crate::pixels_mut(&mut l)? = clip.surface;
         let nid = doc.insert_above(Some(id), l);
         *active = Some(nid);
+        // The new layer is what was selected (Photoshop).
+        doc.selection = None;
         Ok(nid)
     })?;
     Ok(json!({"layer": nid.0}))
@@ -288,9 +299,12 @@ fn merge_visible(s: &mut Session) -> Result<Value> {
         if visible.len() < 2 && !visible.iter().any(|i| doc.layers[*i].is_group()) {
             return Err(EngineError::Other("there are not enough visible layers to merge".into()));
         }
+        // Into the Background when there is one, else into the active layer (Photoshop).
         let lowest = visible[0];
-        let base = doc.layers[lowest].clone();
-        let is_background = base.name == "Background" && base.locks.transparency;
+        let is_background = doc.layers[lowest].name == "Background" && doc.layers[lowest].locks.transparency;
+        let at_active = active.and_then(|a| doc.path_of(a)).and_then(|p| p.first().copied()).filter(|i| !is_background && visible.contains(i));
+        let keep = at_active.unwrap_or(lowest);
+        let base = doc.layers[keep].clone();
         // Composite of visible layers only (hidden ones stay where they are).
         let mut solo = doc.clone();
         solo.layers.retain(|l| l.visible);
@@ -307,7 +321,7 @@ fn merge_visible(s: &mut Session) -> Result<Value> {
         let mid = merged.id;
         let mut out = Vec::with_capacity(doc.layers.len());
         for (i, l) in doc.layers.drain(..).enumerate() {
-            if i == lowest {
+            if i == keep {
                 out.push(merged.clone());
             } else if !l.visible {
                 out.push(l);
@@ -444,8 +458,7 @@ fn transform_again(s: &mut Session) -> Result<Value> {
 /// (#352). The transform is worked out before anything changes, so a refusal leaves no copy.
 fn transform_again_copy(s: &mut Session) -> Result<Value> {
     let p = transform_again_params(s)?;
-    let id = active_id(s)?;
-    s.execute("layer.duplicate", json!({"layer": id.0}))?;
+    s.execute("layer.duplicate", json!({"inPlace": true}))?;
     match s.execute("edit.transform", p) {
         Ok(r) => {
             let st = s.active_mut().ok_or(EngineError::NoDocument)?;
@@ -485,8 +498,8 @@ fn transform_again_params(s: &Session) -> Result<Value> {
             )
             .ok_or(EngineError::Other("the last transform can't be repeated".into()))?;
             let d = s.active().ok_or(EngineError::NoDocument)?;
-            let l = d.doc.layer(active_id(s)?).ok_or(EngineError::Other("no active layer".into()))?;
-            let b = crate::transform_cmds::transform_bounds(&d.doc, l);
+            let ids = crate::transform_cmds::transform_targets(&d.doc, &crate::layer_multi_cmds::selected(s));
+            let b = crate::transform_cmds::targets_frame(&d.doc, &ids);
             if b.is_empty() {
                 return Err(EngineError::Other("nothing to transform".into()));
             }
@@ -846,7 +859,7 @@ mod tests {
         assert_eq!(s.active().unwrap().doc.layers.len(), 4);
     }
 
-    /// Type and shape layers copy their rendered pixels too; groups and adjustments have none.
+    /// Type and shape layers copy their rendered pixels too; a group has none of its own.
     #[test]
     fn copy_reads_any_layer_that_shows_pixels() {
         let mut s = session();
@@ -854,6 +867,8 @@ mod tests {
         assert!(!s.is_enabled("edit.cut"));
         assert!(s.execute("edit.copy", json!({})).is_ok());
         s.execute("layer.groupLayers", json!({})).unwrap();
+        assert!(s.is_enabled("edit.copy"), "a group copies whole");
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
         assert!(!s.is_enabled("edit.copy"));
     }
 

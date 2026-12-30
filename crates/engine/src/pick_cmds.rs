@@ -58,9 +58,50 @@ pub fn layers_at(doc: &Document, x: i32, y: i32) -> Vec<LayerId> {
     out
 }
 
-/// The outermost group containing `id` (the layer itself when it isn't in a group).
+/// The outermost group containing `id`, inside its artboard (the layer itself when it isn't in a
+/// group): clicking something on a board never takes the whole board.
 fn top_group(doc: &Document, id: LayerId) -> LayerId {
-    doc.walk().iter().find(|(_, _, l)| l.id == id).and_then(|(path, _, _)| doc.layer_at(&path[..1])).map_or(id, |l| l.id)
+    let Some(path) = doc.path_of(id) else { return id };
+    (1..=path.len()).filter_map(|n| doc.layer_at(path.get(..n)?)).find(|l| l.artboard().is_none()).map_or(id, |l| l.id)
+}
+
+/// `layer.pickIn`: every visible layer that shows somewhere in a box, as the Move tool's
+/// Auto-Select does when a drag starts where there is nothing to move. Locked layers (the
+/// Background) stay out.
+fn pick_in(s: &mut Session, p: &Value) -> Result<Value> {
+    let v: Vec<f64> = p.get("rect").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+    let [x0, y0, x1, y1] = v[..] else { return Err(EngineError::BadParams { cmd: "layer.pickIn".into(), msg: "missing `rect`: [x0, y0, x1, y1]".into() }) };
+    let area = Rect::new(x0.min(x1).floor() as i32, y0.min(y1).floor() as i32, x0.max(x1).ceil() as i32, y0.max(y1).ceil() as i32);
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let doc = st.doc.clone();
+    let groups = p.get("target").and_then(Value::as_str) == Some("group");
+    let mut ids = if p.get("mode").and_then(Value::as_str) == Some("add") { st.selected_layers() } else { Vec::new() };
+    for (path, _, l) in doc.walk() {
+        let shown = (1..=path.len()).all(|n| path.get(..n).and_then(|q| doc.layer_at(q)).is_some_and(|a| a.visible));
+        let locks = doc.effective_locks(l.id);
+        if !shown || locks.position || locks.all || matches!(l.content, LayerContent::Group(_) | LayerContent::Adjustment(_)) {
+            continue;
+        }
+        let mut b = l.surface().map_or(Rect::EMPTY, photocraft_compose::bounds::content_bounds);
+        if matches!(l.content, LayerContent::Fill(_)) {
+            b = doc.bounds();
+        }
+        if let Some(board) = doc.artboard_of(l.id).and_then(|b| doc.layer(b)).and_then(|b| b.artboard()) {
+            b = b.intersect(&board.rect);
+        }
+        let id = if groups { top_group(&doc, l.id) } else { l.id };
+        if !b.intersect(&area).is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let picked: Vec<u64> = ids.iter().map(|l| l.0).collect();
+    match ids.last().copied() {
+        Some(top) => crate::layer_multi_cmds::set_selection(s, ids, Some(top), Some(top))?,
+        None => {
+            s.execute("select.deselectLayers", json!({}))?;
+        }
+    }
+    Ok(json!({ "layers": picked }))
 }
 
 fn pick(s: &mut Session, p: &Value) -> Result<Value> {
@@ -87,16 +128,28 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![CommandSpec {
-        id: "layer.pickAt",
-        label: "Auto-Select Layer",
-        menu: &[],
-        shortcut: None,
-        params: r##"{"x":px,"y":px,"target":"layer|group"="layer","select":bool=true,"mode":"replace|toggle|add"="replace","list":bool=false (return every layer with pixels there, topmost first)} → {layer} | {layers}"##,
-        enabled: has_doc,
-        journal: false,
-        run: pick,
-    }]
+    vec![
+        CommandSpec {
+            id: "layer.pickAt",
+            label: "Auto-Select Layer",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"x":px,"y":px,"target":"layer|group"="layer","select":bool=true,"mode":"replace|toggle|add"="replace","list":bool=false (return every layer with pixels there, topmost first)} → {layer} | {layers}"##,
+            enabled: has_doc,
+            journal: false,
+            run: pick,
+        },
+        CommandSpec {
+            id: "layer.pickIn",
+            label: "Auto-Select Layers in a Box",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"rect":[x0,y0,x1,y1],"target":"layer|group"="layer","mode":"replace|add"="replace"} → {layers} (none there: no layer stays selected)"##,
+            enabled: has_doc,
+            journal: false,
+            run: pick_in,
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -123,6 +176,23 @@ mod tests {
         // Hidden layers are ignored.
         s.execute("layer.setProps", json!({"layer": a.0, "visible": false})).unwrap();
         assert_eq!(s.execute("layer.pickAt", json!({"x": 5, "y": 5, "select": false})).unwrap()["layer"], bg.0);
+    }
+
+    #[test]
+    fn a_box_picks_the_layers_it_touches_and_groups_stop_at_the_board() {
+        let (mut s, a, b) = two_squares();
+        let mut at = |r: [i32; 4], mode: &str| s.execute("layer.pickIn", json!({"rect": r, "mode": mode})).unwrap()["layers"].clone();
+        assert_eq!(at([25, 25, 0, 0], "replace"), json!([a.0, b.0]), "any corner first, the Background stays out");
+        assert_eq!(at([12, 12, 18, 18], "replace"), json!([]));
+        assert_eq!(s.active().unwrap().active_layer, None, "nothing there: nothing picked");
+        s.execute("layer.select", json!({"layer": a.0})).unwrap();
+        assert_eq!(s.execute("layer.pickIn", json!({"rect": [22, 22, 24, 24], "mode": "add"})).unwrap()["layers"], json!([a.0, b.0]));
+        assert!(s.execute("layer.pickIn", json!({"rect": [1, 2]})).is_err());
+        // On a board, Auto-Select: Group takes the group, not the board.
+        s.execute("layer.select", json!({"layer": a.0})).unwrap();
+        let g = s.execute("layer.new.groupFromLayers", json!({})).unwrap()["layer"].clone();
+        s.execute("layer.new.artboard", json!({"rect": [0, 0, 15, 15]})).unwrap();
+        assert_eq!(s.execute("layer.pickAt", json!({"x": 5, "y": 5, "target": "group"})).unwrap()["layer"], g);
     }
 
     /// Two filled squares: A at (0..10), B at (20..30), both in their own layers.

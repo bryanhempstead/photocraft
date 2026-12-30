@@ -128,14 +128,50 @@ fn rect_param(p: &Value, base: Rect, cmd: &str) -> Result<Rect> {
     Ok(Rect::from_xywh(x, y, w as u32, h as u32))
 }
 
-/// Grow the canvas (right/bottom) so every artboard fits.
-fn fit_canvas(doc: &mut Document) {
-    let (mut w, mut h) = (doc.size.width as i64, doc.size.height as i64);
-    for (_, _, a) in doc.artboards() {
-        w = w.max(i64::from(a.rect.x1));
-        h = h.max(i64::from(a.rect.y1));
+/// Grow the canvas so every artboard, and the loose layers among `ids`, fit on it (Photoshop's
+/// canvas has no edge around artboards). Growing to the left or top moves everything right or
+/// down; `Document::origin` keeps count so views stay where they were.
+pub(crate) fn fit_canvas(doc: &mut Document, ids: &[LayerId]) -> Result<()> {
+    let mut all = doc.bounds();
+    let boards: Vec<Rect> = doc.artboards().iter().map(|b| b.2.rect).collect();
+    if boards.is_empty() {
+        return Ok(());
     }
-    doc.size = Size::new(w.clamp(1, 300_000) as u32, h.clamp(1, 300_000) as u32);
+    let loose = ids.iter().filter(|id| doc.artboard_of(**id).is_none()).filter_map(|id| crate::layer_multi_cmds::layer_bounds(doc.layer(*id)?));
+    let max = 300_000;
+    for r in boards.into_iter().chain(loose) {
+        let u = all.union(&r);
+        if r.x0 > -max && r.y0 > -max && u.width() <= max as u32 && u.height() <= max as u32 {
+            all = u;
+        }
+    }
+    let (dx, dy) = (-all.x0, -all.y0);
+    if (dx, dy) != (0, 0) {
+        crate::image_cmds::translate_doc(doc, "layer.new.artboard", dx, dy)?;
+        doc.origin = [doc.origin[0].saturating_add(dx), doc.origin[1].saturating_add(dy)];
+    }
+    let size = Size::new(all.width(), all.height());
+    if size != doc.size {
+        doc.size = size;
+        crate::canvas_geom::refresh(doc, crate::canvas_geom::Refresh::Shapes);
+    }
+    Ok(())
+}
+
+/// Put `copy`, a duplicate of `src`, above it. A copied artboard goes to the right of its
+/// original, 100 px away (Photoshop), instead of hiding exactly under or over it.
+pub(crate) fn insert_copy(doc: &mut Document, src: LayerId, copy: Layer) -> Result<LayerId> {
+    let id = doc.insert_above(Some(src), copy);
+    if let Some(a) = doc.layer(id).and_then(Layer::artboard) {
+        let dx = i32::try_from(a.rect.width()).unwrap_or(i32::MAX).saturating_add(GAP);
+        let snapshot = doc.clone();
+        if let Some(l) = doc.layer_mut(id) {
+            crate::commands::translate_layer(&snapshot, l, dx, 0);
+            crate::vector_cmds::translate_vectors(&snapshot, l, f64::from(dx), 0.0);
+        }
+        fit_canvas(doc, &[])?;
+    }
+    Ok(id)
 }
 
 fn next_artboard_name(doc: &Document) -> String {
@@ -179,8 +215,13 @@ fn new_artboard(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.edit("New Artboard", |doc, active| {
         let mut g = Layer::group(name.unwrap_or_else(|| next_artboard_name(doc)), vec![]);
         set_artboard(&mut g, Artboard { rect, background, preset });
-        let id = doc.insert_above(None, g);
-        fit_canvas(doc);
+        let id = g.id;
+        let before = doc.clone();
+        // Just above the board being worked on (Photoshop), else on top.
+        let at = active.and_then(|a| doc.path_of(a)).and_then(|p| p.first().copied()).map_or(doc.layers.len(), |i| i + 1);
+        doc.layers.insert(at.min(doc.layers.len()), g);
+        crate::nest::settle(&before, doc, &[]);
+        fit_canvas(doc, &[])?;
         *active = Some(id);
         Ok(id)
     })?;
@@ -200,7 +241,7 @@ fn artboard_from_group(s: &mut Session, p: &Value) -> Result<Value> {
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let rect = crate::layer_multi_cmds::layer_bounds(l).unwrap_or(canvas);
         set_artboard(l, Artboard { rect, background, preset: String::new() });
-        fit_canvas(doc);
+        fit_canvas(doc, &[])?;
         *active = Some(id);
         Ok(rect)
     })?;
@@ -227,7 +268,7 @@ fn artboard_from_layers(s: &mut Session, p: &Value) -> Result<Value> {
         set_artboard(&mut g, Artboard { rect, background, preset: String::new() });
         let gid = doc.insert_above(None, g);
         crate::layer_multi_cmds::check_group_depth(doc, "Artboard from Layers")?;
-        fit_canvas(doc);
+        fit_canvas(doc, &[])?;
         *active = Some(gid);
         Ok((gid, rect))
     })?;
@@ -256,6 +297,7 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     let name = p.get("name").and_then(Value::as_str).map(str::to_string);
     let move_contents = p.get("moveContents").and_then(Value::as_bool).unwrap_or(true);
     s.edit("Edit Artboard", |doc, _| {
+        let before = doc.clone();
         let (dx, dy) = (rect.x0 - old.rect.x0, rect.y0 - old.rect.y0);
         if move_contents && (dx, dy) != (0, 0) {
             let snapshot = doc.clone();
@@ -278,7 +320,8 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
             None if rect.width() != old.rect.width() || rect.height() != old.rect.height() => a.preset.clear(),
             None => {}
         }
-        fit_canvas(doc);
+        crate::nest::settle(&before, doc, &[]);
+        fit_canvas(doc, &[])?;
         Ok(())
     })?;
     Ok(json!({"layer": id.0, "rect": [rect.x0, rect.y0, rect.width(), rect.height()]}))

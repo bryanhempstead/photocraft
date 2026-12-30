@@ -122,7 +122,7 @@ fn step_layer(app: &mut PhotocraftApp, delta: f32) -> Result<Value, String> {
     }
     let v = ((layer.opacity + delta) * 100.0).round().clamp(0.0, 100.0) / 100.0;
     let id = layer.id.0;
-    app.run("layer.setProps", json!({"layer": id, "opacity": v}))?;
+    app.run("layer.setProps", json!({"layer": id, "selected": true, "opacity": v}))?;
     Ok(json!({"opacity": v}))
 }
 
@@ -138,7 +138,7 @@ fn step_blend(app: &mut PhotocraftApp, dir: i32) -> Result<Value, String> {
     let n = modes.len() as i32;
     let next = modes.get((at + dir).rem_euclid(n.max(1)) as usize).copied().unwrap_or(BlendMode::Normal);
     let id = layer.id.0;
-    app.run("layer.setProps", json!({"layer": id, "blend": next.label()}))?;
+    app.run("layer.setProps", json!({"layer": id, "selected": true, "blend": next.label()}))?;
     Ok(json!({"blend": next.label()}))
 }
 

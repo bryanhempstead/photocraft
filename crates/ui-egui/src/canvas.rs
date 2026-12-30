@@ -52,6 +52,8 @@ pub struct Drag {
     /// A marquee or lasso drag that started inside the selection moves it instead of drawing:
     /// `Some(false)` moves the outline, `Some(true)` moves the floating piece (`select.float`).
     pub sel_move: Option<bool>,
+    /// A Move-tool drag that started on nothing: it draws a box that picks the layers it touches.
+    pub pick_box: bool,
     pub lasso: Option<crate::lasso_ui::Lasso>,
 }
 
@@ -68,6 +70,7 @@ impl Drag {
             released: egui::Modifiers::NONE,
             reposition: false,
             sel_move: None,
+            pick_box: false,
             lasso: None,
         }
     }
@@ -1549,6 +1552,33 @@ fn hdr_preview(app: &PhotocraftApp, doc: &photocraft_doc::Document) -> Option<[f
     app.session.color.hdr_preview(doc).map(|h| [h.exposure, h.gamma])
 }
 
+/// Keep the zoom level when the document's size changed. Like Photoshop, a resized document is
+/// centred again, but a canvas that grew around its artboards stays where it is on screen.
+fn follow_canvas(view: &mut View, doc: &photocraft_doc::Document) {
+    let size = [doc.size.width, doc.size.height];
+    if view.doc_size == size && view.doc_origin == doc.origin {
+        return;
+    }
+    if view.doc_size != [0, 0] {
+        let [cx, cy] = view.center;
+        let moved = [cx + (doc.origin[0] - view.doc_origin[0]) as f32, cy + (doc.origin[1] - view.doc_origin[1]) as f32];
+        let inside = moved.iter().zip(size).all(|(c, s)| (0.0..=s as f32).contains(c));
+        let boards = doc.layers.iter().any(|l| matches!(&l.content, photocraft_doc::LayerContent::Group(g) if g.artboard.is_some()));
+        view.center = if boards && inside { moved } else { [size[0] as f32 / 2.0, size[1] as f32 / 2.0] };
+    }
+    view.doc_size = size;
+    view.doc_origin = doc.origin;
+}
+
+/// The pointer of a tool that isn't an arrow or a brush: the tool's own icon, or a crosshair for
+/// the others and with Preferences › Cursors › Other Cursors › Precise.
+fn tool_pointer(app: &PhotocraftApp, ctx: &egui::Context, tool: Tool, p: Pos2) -> egui::CursorIcon {
+    let precise = app.session.prefs().cursors.other == photocraft_engine::prefs::OtherCursor::Precise;
+    let Some((icon, hot)) = crate::icons::tool_cursor(tool).filter(|_| !precise) else { return egui::CursorIcon::Crosshair };
+    crate::icons::cursor(ctx, icon, p, hot, crate::icons::CURSOR);
+    egui::CursorIcon::None
+}
+
 /// Draw one canvas view and handle its input. `primary` = main window (tools active).
 pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect: Rect, mut view: View, primary: bool) -> View {
     let ctx = ui.ctx().clone();
@@ -1561,14 +1591,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let full = rect;
     let rect = if primary { crate::rulers::content_rect(app, rect) } else { rect };
     let doc = app.session.documents()[idx].doc.clone();
-    let size = [doc.size.width, doc.size.height];
-    if view.doc_size != size {
-        // Like Photoshop: keep the zoom level, re-centre the resized document.
-        if view.doc_size != [0, 0] {
-            view.center = [size[0] as f32 / 2.0, size[1] as f32 / 2.0];
-        }
-        view.doc_size = size;
-    }
+    follow_canvas(&mut view, &doc);
     if view.fit_pending && rect.width() > 50.0 {
         fit_view(&mut view, &doc, rect.size());
     }
@@ -2050,10 +2073,23 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         } else if let Some(c) = response.hover_pos().filter(|_| tool == Tool::Crop).and_then(|p| crate::crop_ui::cursor(app, xf.to_doc(p))) {
             ui.ctx().set_cursor_icon(c);
         } else if app.drag.as_ref().is_some_and(|d| d.sel_move.is_some())
-            || response.hover_pos().is_some_and(|p| app.drag.is_none() && selection_drag_kind(app, tool, xf.to_doc(p), ui.input(|i| i.modifiers)).is_some())
+            || response.hover_pos().is_some_and(|p| {
+                let mods = ui.input(|i| i.modifiers);
+                app.drag.is_none()
+                    && (selection_drag_kind(app, tool, xf.to_doc(p), mods).is_some() || (tool == Tool::Move && moves_pixels_at(app, xf.to_doc(p), mods)))
+            })
         {
-            // Over the ants with a marquee or lasso: a press drags the selection.
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+            // Over the ants: a press drags the selection. The small mark beside the arrow says
+            // what goes along: scissors for the pixels, a dashed box for the outline alone.
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            if let Some(p) = response.hover_pos() {
+                let mods = ui.input(|i| i.modifiers);
+                let cuts = app
+                    .drag
+                    .as_ref()
+                    .map_or_else(|| tool == Tool::Move || selection_drag_kind(app, tool, xf.to_doc(p), mods) == Some(true), |d| d.sel_move == Some(true));
+                crate::icons::cursor(&ctx, if cuts { "scissors" } else { "square-dashed" }, p, vec2(-1.0, -0.9), 12.0);
+            }
         } else if let Some(p) = response.hover_pos() {
             let alt = ui.input(|i| i.modifiers.alt);
             let icon = match tool {
@@ -2061,7 +2097,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
                 t if resizing && crate::brush_resize::applies(t) => egui::CursorIcon::None,
                 // ⌥ turns a painting tool into the Eyedropper (`alt_eyedropper`).
                 t if app.alt_sampling || (app.drag.is_none() && alt_samples(t, crate::workspace_ui::sticky_mods(app, ui.input(|i| i.modifiers)))) => {
-                    egui::CursorIcon::Crosshair
+                    tool_pointer(app, &ctx, Tool::Eyedropper, p)
                 }
                 t if t.is_brushlike() || t == Tool::QuickSelection => {
                     // Preferences › Cursors: brush tip outline (normal = the 50% contour, or
@@ -2112,7 +2148,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
                     }
                 }
                 // Preferences › Cursors › Other Cursors: Precise shows a crosshair for every tool.
-                Tool::Move | Tool::Type | Tool::VerticalType | Tool::Eyedropper
+                Tool::Move | Tool::Type | Tool::VerticalType | Tool::PathSelection | Tool::SliceSelect
                     if app.session.prefs().cursors.other == photocraft_engine::prefs::OtherCursor::Precise =>
                 {
                     egui::CursorIcon::Crosshair
@@ -2135,8 +2171,12 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
                     }
                 }
                 Tool::Type | Tool::VerticalType => egui::CursorIcon::Text,
-                Tool::MagneticLasso => crate::magnetic_lasso_ui::cursor(app, &painter, p, view.zoom),
-                _ => egui::CursorIcon::Crosshair,
+                Tool::MagneticLasso => {
+                    crate::magnetic_lasso_ui::cursor(app, &painter, p, view.zoom);
+                    tool_pointer(app, &ctx, tool, p)
+                }
+                Tool::PathSelection | Tool::SliceSelect => egui::CursorIcon::Default,
+                _ => tool_pointer(app, &ctx, tool, p),
             };
             let icon = visible_crosshair(icon, &painter, p, cfg!(target_os = "windows"));
             ui.ctx().set_cursor_icon(icon);
@@ -2301,7 +2341,8 @@ fn transform_controls_rect(app: &PhotocraftApp, xf: &ViewXform) -> Option<Rect> 
     if crate::doc_props_ui::is_background(&st.doc, l) {
         return None;
     }
-    let b = photocraft_engine::transform_cmds::transform_bounds(&st.doc, l);
+    use photocraft_engine::transform_cmds as tc;
+    let b = tc::targets_frame(&st.doc, &tc::transform_targets(&st.doc, &photocraft_engine::layer_multi_cmds::selected(&app.session)));
     if b.is_empty() {
         return None;
     }
@@ -2354,6 +2395,11 @@ fn draw_drag_preview(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &View
         return;
     }
     let last = d.points.last().map(|p| [p[0], p[1]]).unwrap_or(d.start);
+    if d.pick_box {
+        let r = Rect::from_two_pos(xf.to_screen(d.start[0] as f32, d.start[1] as f32), xf.to_screen(last[0] as f32, last[1] as f32));
+        crate::tool_feedback::draw_ants(painter, &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], true);
+        return;
+    }
     let marquee = matches!(d.tool, Tool::RectMarquee | Tool::EllipseMarquee).then(|| marquee_corners(&app.ui.tool_options, d, last));
     if let Some((a, b)) = marquee {
         draw_marquee_readout(painter.ctx(), xf.to_screen(last[0] as f32, last[1] as f32), marquee_readout(marquee_px(a, b)));
@@ -2586,11 +2632,30 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
                 app.guide_drag = Some(crate::rulers::GuideDrag { vertical, index: Some(i), pos: if vertical { x } else { y } });
                 return;
             }
+            // Inside the selection: just the selected pixels move, as a floating piece.
+            if moves_pixels_at(app, [x, y], mods) {
+                if let Err(e) = app.run("select.float", json!({"dx": 0, "dy": 0})) {
+                    app.ui.status = e;
+                    app.ui.status_error = true;
+                    return;
+                }
+                let mut d = Drag::new(tool, [x, y], vec![[x, y, 1.0]], mods, false);
+                d.sel_move = Some(true);
+                app.drag = Some(d);
+                return;
+            }
             // Auto-Select (or ⌘-click while it is off) picks the layer under the pointer first.
             if app.ui.tool_options.move_auto_select != mods.command {
                 let target = app.ui.tool_options.move_target.clone();
                 let mode = if mods.shift { "add" } else { "replace" };
+                let loose = crate::move_ui::nothing_to_move_at(app, x, y);
                 let _ = crate::layer_reveal::pick_at(app, json!({"x": x, "y": y, "target": target, "mode": mode}));
+                if loose {
+                    let mut d = Drag::new(tool, [x, y], vec![[x, y, 1.0]], mods, false);
+                    d.pick_box = true;
+                    app.drag = Some(d);
+                    return;
+                }
             }
         }
         ToolEvent::Move { x, y, .. } => {
@@ -2709,6 +2774,10 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             if d.tool == Tool::Move && d.points.len() < 2 && matches!(raw, ToolEvent::Up { x, y } if [x, y] == d.start) {
                 app.move_preview = None;
                 crate::move_mods::finish(app);
+                // A click where there is no layer at all lets go of the picked ones.
+                if d.pick_box && !mods.shift && crate::layer_pick_ui::layers_at(app, x, y).is_empty() && app.session.is_enabled("select.deselectLayers") {
+                    let _ = app.run("select.deselectLayers", json!({}));
+                }
                 return;
             }
             if d.points.last().is_none_or(|p| p[0] != x || p[1] != y) {
@@ -2750,6 +2819,11 @@ pub fn selection_drag_kind(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: e
     (!mods.command && selection_mode(app, mods) == "replace").then_some(false)
 }
 
+/// Does the Move tool, pressed at `p`, drag the selected pixels rather than a layer?
+fn moves_pixels_at(app: &PhotocraftApp, p: [f64; 2], mods: egui::Modifiers) -> bool {
+    !mods.alt && !mods.command && crate::move_ui::moves_selected_pixels(app) && selection_drag_kind(app, Tool::RectMarquee, p, mods).is_some()
+}
+
 /// Whole-pixel offset of a selection drag in progress (`Drag::sel_move`).
 pub(crate) fn selection_drag_delta(app: &PhotocraftApp) -> Option<(i32, i32)> {
     let d = app.drag.as_ref().filter(|d| d.sel_move.is_some())?;
@@ -2784,6 +2858,15 @@ pub(crate) fn finish_gesture(app: &mut PhotocraftApp, d: Drag) {
     let end = d.points.last().copied().unwrap_or([d.start[0], d.start[1], 1.0]);
     if let Some(floating) = d.sel_move {
         finish_selection_drag(app, floating, d.start, [end[0], end[1]]);
+        return;
+    }
+    if d.pick_box {
+        let mode = if d.modifiers.shift { "add" } else { "replace" };
+        let target = app.ui.tool_options.move_target.clone();
+        if let Err(e) = app.run("layer.pickIn", json!({"rect": [d.start[0], d.start[1], end[0], end[1]], "target": target, "mode": mode})) {
+            app.ui.status = e;
+        }
+        app.reveal_active = true;
         return;
     }
     // Where the next ⇧-click line starts.

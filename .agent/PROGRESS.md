@@ -14,6 +14,24 @@ Commit on `main`; `origin` = github.com/bryanhempstead/photocraft (his fork), `u
   set by hand), `vector/pattern_presets.rs` has Basic / Tilings / Cyberpunk, `engine/pattern_fill_cmds.rs` the commands
   (`pattern.fill.*`), `ui-egui/pattern_fill_ui.rs` the panel and canvas handles. Written fresh: nothing from the GPL
   studio.3d code. Limits: a PSD keeps the drawn shapes, not the settings (.pcraft keeps both); at most 10,000 shapes.
+  Since 2026-12-30: several shapes in one pattern (`mix` up to 8, `order` alternate / row / column / random, row and column offsets).
+- [x] (claude, 2026-12-30) **Text Shape: text along lines, bent, inside shapes, inflated** (235a87c2d; not installed). Type › Text
+  Shape… or Properties; styles are picked by picture. `TextLayer.form` + `warp` (`doc/text_form.rs`), `text/src/form.rs` lays the letters out,
+  `ui-egui/text_shape_ui.rs` the panel, lines and spots on the canvas. The text stays editable. Limit: a PSD keeps the bends (Photoshop's
+  Warp Text) and the drawn pixels; lines, outlines and spots stay editable only in .pcraft.
+- [x] (claude, 2026-12-30) **Clothing Mock-Up** (not installed). Layer › Clothing Mock-Up…, or a double-click on a mock-up's
+  thumbnail / Edit Contents. New crate `crates/mockup` (no window, no I/O): `cut` (tee, oversize, long sleeve, sweatshirt, hoodie,
+  tank, tote as flat panels), `drape` (sews and hangs them, 1 to 2 s, cached), `mesh::slides` (artwork over a seam), `render`
+  (software: 3D, flat, five prints), `model` (OBJ/STL into panels: folds, own map, cuts and joins by hand), `file` (`.sgar`).
+  `engine/clothing_cmds.rs`: the layer is a smart object whose PNG carries the settings, model and pictures in a private chunk, so
+  a PSD keeps it editable in PhotoCraft too. `ui-egui/clothing_ui.rs` the window (`Studio`). The `.sgar` garments of studio.3d are
+  AGPL: read at run time from a folder the user picks, only their path is stored; never copy one into the repo or a document.
+  Limits: the cloth hangs once and does not move; one light; art that crosses a round armhole seam shifts a little along it.
+- [x] (claude, 2026-12-30) **Photoshop side-by-side: boards, layers, moving, selections, files** (not installed). Findings and what
+  is left: `docs/photoshop-side-by-side.md`; rerun with `tools/ps-side-by-side` (opens Photoshop). Boards 47/50, layers 35/36, moving
+  and transforming 36/41, Magic Wand exact. `nest.rs` (boards take in and let go), `layer_multi_cmds.rs` (several layers at once),
+  `layer.pickIn` (Move tool box), `transform_cmds.rs::snap_box`, `algo/selection.rs` (Modify and wand rules), JPG resolution, TIFF for
+  Photoshop. Checked again in Photoshop: layered PSD and TIFF, PNG, JPG with its resolution, both ways. PSB, WebP and boards in files were not rerun.
 - [x] (claude, 2026-12-24) **frames document: Ashley with beanie, thin glasses, fixed pants, black Crocs.** New smart-object layer `ashley.beanie.crocs` in black.frame 11x14, same spot and size as `ashley.dance copy` (kept, hidden). Done in the running app; saved 2026-12-24. No code changed. Tip: a layer file with the same canvas size, dragged from the Layers panel onto the other document's tab, keeps its exact position.
 - [x] (claude, 2026-12-24) **Selection tools' Edge option; clicks, drops and scrolling around artboards** (installed 2026-12-24; previous app in `target/previous-app/PhotoCraft-dec24b.app`). `crates/engine/src/edge_cmds.rs`: `select.edge` and the `edge` param of `select.object/quick/magicWand/subject` move the outline by pixels from the outline as found (kept in `DocState.selection_edge`, so it never trims twice); options bar `retouch_ui::edge_field` (Object/Quick start at -1, Wand at 0). `pick_cmds::layers_at` skips what an artboard cuts off: his sky layer spans the whole document and took every click on the other boards. Dropping a layer anywhere on an artboard row nests it; `canvas::edge_scroll` scrolls while a drag is held at the edge; `layer_reveal::pick_at` shows a clicked layer's row even when it was already active; the Photoshop workspace starts on the Move tool.
 - [x] (claude, 2026-12-24) **Pictures instead of lists: Quick Export cards, option thumbnails in filter windows** (installed 2026-12-24; previous app in `target/previous-app/PhotoCraft-dec24.app`). `crates/ui-egui/src/option_thumbs.rs` (`Shop`) draws an option on a small copy of the active layer, 12 ms a frame, cached; used by the Dither panel and by every choice field in the generic filter dialog (`filter_dialog::choice_tiles`). `quick_save_ui.rs`: a card per artboard with its picture; with a print size, the paper and the chosen fit (`Sheet`, mirrors the engine's `quick_save::on_page`); page number badge for one PDF; drag reorders, shift-click runs. Fixed: the live preview of a filter on a smart object in a large document (shown from a smaller copy) landed in the wrong place; `preview_document` now swaps the smart layer for its pixels.

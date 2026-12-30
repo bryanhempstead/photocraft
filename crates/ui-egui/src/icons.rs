@@ -57,6 +57,28 @@ pub fn cursor(ctx: &egui::Context, name: &str, p: egui::Pos2, hot: Vec2, size: f
     });
 }
 
+/// Size of a tool's own pointer ([`tool_cursor`]) in screen points.
+pub const CURSOR: f32 = 20.0;
+
+/// Tools whose pointer is the tool itself, as in Photoshop, rather than a crosshair, an arrow or
+/// the brush: the icon, and where in its box the working tip is.
+pub fn tool_cursor(t: Tool) -> Option<(&'static str, Vec2)> {
+    let (x, y) = match t {
+        Tool::Lasso | Tool::PolygonLasso => (7.0, 22.0),
+        Tool::MagneticLasso => (7.7, 21.7),
+        Tool::MagicWand => (20.0, 4.0),
+        Tool::Eyedropper => (2.0, 22.0),
+        Tool::PaintBucket => (20.0, 22.0),
+        Tool::Pen => (2.0, 2.0),
+        Tool::Slice => (4.0, 20.0),
+        Tool::Note => (2.0, 21.5),
+        Tool::DirectSelection => (4.0, 4.0),
+        _ => return None,
+    };
+    let icon = if t == Tool::PolygonLasso { "lasso" } else { tool_icon(t) };
+    Some((icon, Vec2::new(x, y) / 24.0))
+}
+
 pub fn tool_icon(t: Tool) -> &'static str {
     match t {
         Tool::Move => "move",
