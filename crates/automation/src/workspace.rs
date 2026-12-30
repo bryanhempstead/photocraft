@@ -263,6 +263,10 @@ fn command_uses_ambient_path(id: &str, params: &Value) -> bool {
             params.get("data").is_none() && params.get("path").is_some()
         }
         "plugin.reload" => true,
+        // A garment or model file, a picture file, a folder to list.
+        "clothing.new" | "clothing.set" | "clothing.addArt" | "clothing.garments" => {
+            ["model", "path", "folder"].iter().any(|k| params.get(k).is_some()) || params.pointer("/garment/from").is_some_and(|f| f == "file")
+        }
         _ => false,
     }
 }

@@ -159,6 +159,10 @@ pub(crate) fn invoke_unguarded(app: &mut PhotocraftApp, ctx: &egui::Context, id:
     if let Some(r) = crate::pattern_fill_ui::menu(app, id, &params) {
         return r;
     }
+    // Layer › Clothing Mock-Up: its window.
+    if let Some(r) = crate::clothing_ui::menu(app, id, &params) {
+        return r;
+    }
     // Type › Text Shape: its panel.
     if let Some(r) = crate::text_shape_ui::menu(app, id, &params) {
         return r;

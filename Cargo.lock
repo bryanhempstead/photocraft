@@ -3903,6 +3903,7 @@ dependencies = [
  "photocraft-format",
  "photocraft-geom",
  "photocraft-io",
+ "photocraft-mockup",
  "photocraft-ops",
  "photocraft-paint",
  "photocraft-plugins",
@@ -3989,6 +3990,14 @@ dependencies = [
  "proptest",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "photocraft-mockup"
+version = "0.5.0"
+dependencies = [
+ "rayon",
+ "serde",
 ]
 
 [[package]]
@@ -4129,6 +4138,7 @@ dependencies = [
  "photocraft-geom",
  "photocraft-gpu",
  "photocraft-io",
+ "photocraft-mockup",
  "photocraft-plugins",
  "photocraft-psd",
  "photocraft-raster",

@@ -30,7 +30,7 @@ const LABEL: f32 = 76.0;
 const FIELD: f32 = 74.0;
 /// Inside the scroll bar; a button is half of it.
 pub(crate) const INNER: f32 = WIDTH - 12.0;
-const HALF: f32 = (INNER - GAP) / 2.0;
+pub(crate) const HALF: f32 = (INNER - GAP) / 2.0;
 const ACROSS: usize = 4;
 pub(crate) const THUMB: usize = 112;
 /// Points within which a handle is grabbed.

@@ -210,6 +210,11 @@ pub fn native(automation: Option<photocraft_automation::AuthorizedWorkspace>) ->
             let bytes = photocraft_format::read_file(&path).map_err(|e| e.to_string());
             Some((path.to_string_lossy().to_string(), bytes))
         })),
+        pick_kind: Some(Box::new(|exts: &[&str]| {
+            let path = rfd::FileDialog::new().add_filter("Files", exts).pick_file()?;
+            let bytes = photocraft_format::read_file(&path).map_err(|e| e.to_string());
+            Some((path.to_string_lossy().to_string(), bytes))
+        })),
         pick_open_paths: Some(Box::new(|| {
             rfd::FileDialog::new()
                 .add_filter("All Formats", OPEN_EXTS)

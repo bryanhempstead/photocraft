@@ -20,6 +20,7 @@ pub mod brush_preset_cmds;
 pub mod build_info;
 mod canvas_geom;
 pub mod channel_cmds;
+pub mod clothing_cmds;
 pub mod color_cmds;
 pub mod commands;
 pub mod comps_cmds;

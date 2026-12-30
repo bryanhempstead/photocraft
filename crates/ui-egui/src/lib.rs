@@ -39,6 +39,7 @@ pub mod channel_view;
 pub mod channels_panel;
 pub mod chrome_ui;
 pub mod cjk_fonts;
+pub mod clothing_ui;
 pub mod color_picker_ui;
 pub mod color_range_ui;
 pub mod comps_ui;
@@ -192,6 +193,7 @@ pub type ExportFn = Box<dyn Fn(&Document, &str, &ExportSettings) -> Result<(Vec<
 /// The picked file's name and its bytes, or why it could not be read (shown like any other open
 /// failure); `None` when the dialog was cancelled.
 pub type PickOpenFn = Box<dyn FnMut() -> Option<(String, Result<Vec<u8>, String>)>>;
+pub type PickKindFn = Box<dyn FnMut(&[&str]) -> Option<(String, Result<Vec<u8>, String>)>>;
 /// File › Open's multi-file picker: the selected paths, `None` when cancelled.
 pub type PickOpenPathsFn = Box<dyn FnMut() -> Option<Vec<String>>>;
 pub type PickFolderFn = Box<dyn FnMut(&str) -> Option<String>>;
@@ -252,6 +254,8 @@ pub struct Services {
     pub export: Option<ExportFn>,
     /// Show a single-file picker for commands that import one file (Open As, presets, scripts).
     pub pick_open: Option<PickOpenFn>,
+    /// The same for files with one of the given extensions (3D models, SVG).
+    pub pick_kind: Option<PickKindFn>,
     /// Show File › Open's multi-file picker; returns the selected paths.
     pub pick_open_paths: Option<PickOpenPathsFn>,
     /// Show a "save file" dialog; returns a path/name to write.
@@ -421,6 +425,7 @@ pub struct PhotocraftApp {
     /// Shape Pattern panel and its canvas handles.
     pub(crate) pattern_panel: pattern_fill_ui::PatternPanel,
     pub(crate) text_shape: text_shape_ui::TextShapePanel,
+    pub(crate) clothing: Option<Box<clothing_ui::Studio>>,
     /// How the text being edited is bent, for the caret (see [`Self::type_layout`]).
     pub(crate) type_bend: Option<((u64, u64, u64), Option<photocraft_text::warp::Warp>)>,
     /// Filter › Camera Raw Filter dialog (camera_raw_ui).
@@ -548,6 +553,7 @@ impl PhotocraftApp {
             gradient: Default::default(),
             pattern_panel: Default::default(),
             text_shape: Default::default(),
+            clothing: None,
             type_bend: None,
             camera_raw: None,
             wide_angle: None,
@@ -1044,7 +1050,9 @@ impl eframe::App for PhotocraftApp {
             ctx.request_repaint();
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && self.clothing.is_some() {
+            clothing_ui::dropped(self, ctx, dropped);
+        } else if !dropped.is_empty() {
             let at = self.services.cursor_pos.as_mut().and_then(|f| f(ctx));
             self.open_dropped(ctx, dropped, at);
         }
@@ -1109,6 +1117,7 @@ impl eframe::App for PhotocraftApp {
         timeline_ui::windows(self, &ctx);
         pattern_fill_ui::window(self, &ctx);
         text_shape_ui::window(self, &ctx);
+        clothing_ui::window(self, &ctx);
         workspace_ui::windows(self, &ctx);
         palette::show(self, &ctx);
         dialogs::show(self, &ctx);

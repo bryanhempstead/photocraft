@@ -1,0 +1,16 @@
+[package]
+name = "photocraft-mockup"
+description = "Clothing mock-ups: sewn and draped garments, their flat panels, artwork on them, and a software renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true }
