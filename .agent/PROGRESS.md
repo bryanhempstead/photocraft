@@ -8,9 +8,10 @@ Commit on `main`; `origin` = github.com/bryanhempstead/photocraft (his fork), `u
 
 ## Open
 - [x] (claude, 2027-01-02) **Installed 97313bd23 in /Applications** on Bryan's yes. Previous app: `target/previous-app/PhotoCraft-jan02.zip`.
-- [ ] **Text Shape: try it by hand** (left from 2027-01-02: a scheduled run can't be given screen access). In a throwaway document: text on a
-  line, a bend, inside a shape, inflate; close without saving. So far only command-line renders (looked at) and the four pointer UI tests passed.
-  Same for the new preferences below: tests and offscreen pictures only, nothing tried in the running app, on a trackpad or on a touch screen.
+- [x] (claude, 2027-01-02) **Text Shape tried by hand in the installed app**: circle, oval fill, a bend, inflate a spot, own drawn line. All work; text
+  stands in the middle of a drawn line on purpose (Move Along shifts it). The document was closed unsaved.
+- [ ] **New preferences: try them by hand.** Only looked at Settings > File Handling in the running app; the rest has tests and offscreen
+  pictures only, nothing tried on a trackpad or a touch screen.
 - [ ] **Preferences that need Bryan's decision.** `plug_ins.generator_enabled`: Image Assets works today but the stored value is off, so obeying
   it would switch it off. `integrations.allow_agent_control`, `integrations.control_port`, `plug_ins.allow_scripts_to_connect`: they open the app
   to outside control, untouched on purpose.
