@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use egui::{Color32, Pos2, Stroke};
 use photocraft_doc::{Document, LayerContent, LayerId, TextLayer};
+use photocraft_engine::prefs::{FontPreview, TypeUnit};
 use photocraft_geom::{Affine, Point};
 use photocraft_text::TextLayout;
 use serde_json::json;
@@ -17,6 +18,34 @@ use crate::canvas::ViewXform;
 use crate::state::TextEdit;
 
 pub const PLACEHOLDER: &str = "Lorem Ipsum";
+
+/// Where the shell keeps the recently picked font families (`prefs.dialogs`).
+const RECENT_FONTS: &str = "type.recentFonts";
+
+/// History steps a type edit session can make: Cancel takes these back one by one.
+const TYPE_STEPS: [&str; 16] = [
+    "New Type Layer",
+    "Edit Type",
+    "Set Type Style",
+    "Kerning",
+    "Anti-Alias",
+    "Change Text Orientation",
+    "Convert to Paragraph Text",
+    "Convert to Point Text",
+    "Warp Text",
+    "Text Shape",
+    "Change OpenType Feature",
+    "Paste Lorem Ipsum",
+    "Load Default Type Styles",
+    "Apply Character Style",
+    "Apply Paragraph Style",
+    "Insert Glyph",
+];
+
+/// Layout caches follow the document revision and Missing Glyph Protection.
+fn cache_key(doc: &Document, revision: u64, id: LayerId) -> (u64, u64, u64) {
+    (doc.id.0, revision << 1 | u64::from(photocraft_text::missing_glyph_protection()), id.0)
+}
 
 fn text_layer(doc: &Document, id: LayerId) -> Option<&TextLayer> {
     match &doc.layer(id)?.content {
@@ -34,7 +63,7 @@ pub fn layout(app: &mut PhotocraftApp, id: LayerId) -> Option<(Arc<TextLayout>, 
     let st = app.session.active()?;
     let (doc, rev) = (st.doc.clone(), st.revision);
     let t = text_layer(&doc, id)?;
-    let key = (doc.id.0, rev, id.0);
+    let key = cache_key(&doc, rev, id);
     if let Some((k, l)) = &app.type_layout
         && *k == key
     {
@@ -87,6 +116,7 @@ fn shows_own_layout(doc: &Document, t: &TextLayer) -> bool {
 fn begin_edit(app: &mut PhotocraftApp, id: LayerId, key: &str) -> Result<(), String> {
     let st = app.session.active().ok_or("no document open")?;
     let doc = st.doc.clone();
+    app.type_session = Some((key.to_string(), doc.clone()));
     if let Some(t) = text_layer(&doc, id)
         && !shows_own_layout(&doc, t)
     {
@@ -121,7 +151,7 @@ pub fn edit_active(app: &mut PhotocraftApp) -> Result<(), String> {
 pub(crate) fn bend(app: &mut PhotocraftApp, id: LayerId) -> Option<photocraft_text::warp::Warp> {
     let (l, ..) = layout(app, id)?;
     let st = app.session.active()?;
-    let key = (st.doc.id.0, st.revision, id.0);
+    let key = cache_key(&st.doc, st.revision, id);
     if let Some((k, w)) = &app.type_bend
         && *k == key
     {
@@ -281,8 +311,10 @@ pub fn pointer_up(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2]) {
     let (w, h) = ((end[0] - start[0]).abs(), (end[1] - start[1]).abs());
     let min = 4.0 / app.current_zoom().max(0.01) as f64;
     let o = app.ui.tool_options.clone();
+    let placeholder = app.session.prefs().type_.fill_new_type_layers_with_placeholder;
+    let before = app.session.active().map(|s| s.doc.clone());
     let mut p = json!({
-        "text": PLACEHOLDER,
+        "text": if placeholder { PLACEHOLDER } else { "" },
         "orientation": if app.ui.tool == crate::state::Tool::VerticalType { "vertical" } else { "horizontal" },
         "font": o.type_font,
         "fontStyle": o.type_style,
@@ -304,10 +336,33 @@ pub fn pointer_up(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2]) {
         if o.type_aa != "sharp" {
             let _ = app.run("type.edit", json!({"layer": id, "antialias": o.type_aa, "coalesce": key}));
         }
+        if placeholder {
+            fill_box(app, LayerId(id), &key);
+        }
+        app.type_session = before.map(|d| (key.clone(), d));
         // Like Photoshop: the placeholder is selected, so typing replaces it.
-        let n = PLACEHOLDER.chars().count();
+        let n = current_text(app, LayerId(id)).map_or(0, |t| t.chars().count());
         app.ui.text_edit = Some(TextEdit { layer: id, caret: n, anchor: 0, session: key, created: true, dragging: false, resize: None, preedit: None });
     }
+}
+
+/// Photoshop's placeholder in a new paragraph box: as much Lorem Ipsum as the box shows. Point
+/// text and a box too small for a line keep [`PLACEHOLDER`].
+fn fill_box(app: &mut PhotocraftApp, id: LayerId, key: &str) {
+    let Some((_, _, w, h)) = box_shape(app, id) else { return };
+    let dpi = app.session.active().map_or(72.0, |s| s.doc.resolution_dpi);
+    let px = (app.ui.tool_options.type_size * dpi / 72.0).max(1.0);
+    // More characters than the box can hold (a glyph takes more than 0.4 em² of it).
+    let most = f64::from(w / px * h / px / 0.4);
+    let most = if most.is_finite() { (most.ceil() as usize).clamp(PLACEHOLDER.len(), 20_000) } else { PLACEHOLDER.len() };
+    let filler: String = photocraft_engine::type_extra_cmds::LOREM_IPSUM.chars().chain([' ']).cycle().take(most).collect();
+    let set = |app: &mut PhotocraftApp, text: &str| app.run("type.edit", json!({"layer": id.0, "text": text, "coalesce": key})).is_ok();
+    if !set(app, &filler) {
+        return;
+    }
+    let end = layout(app, id).and_then(|(l, ..)| l.lines.last().map(|ln| ln.range.end)).unwrap_or(0);
+    let shown = filler.get(..end).unwrap_or_default().trim_end();
+    set(app, if shown.is_empty() { PLACEHOLDER } else { shown });
 }
 
 fn session_key(app: &mut PhotocraftApp) -> String {
@@ -332,6 +387,37 @@ fn insert(app: &mut PhotocraftApp, s: &str) {
         e.caret = a + s.chars().count();
         e.anchor = e.caret;
     }
+}
+
+/// Curly quotes for typed `"` and `'`: opening at the start, after a space, an opening bracket or
+/// another opening quote, else closing (which is also the apostrophe).
+fn curly_quotes(mut before: Option<char>, typed: &str) -> String {
+    typed
+        .chars()
+        .map(|c| {
+            let opening = before.is_none_or(|p| p.is_whitespace() || matches!(p, '\u{3}' | '(' | '[' | '{' | '<' | '“' | '‘'));
+            let out = match c {
+                '"' if opening => '“',
+                '"' => '”',
+                '\'' if opening => '‘',
+                '\'' => '’',
+                c => c,
+            };
+            before = Some(out);
+            out
+        })
+        .collect()
+}
+
+/// Characters typed at the keyboard as they go into the text (Preferences › Type › Use Smart
+/// Quotes). Pasted text never comes through here.
+fn as_typed(app: &PhotocraftApp, ed: &TextEdit, s: &str) -> String {
+    if !app.session.prefs().type_.smart_quotes || !s.contains(['"', '\'']) {
+        return s.to_string();
+    }
+    let at = ed.preedit.map_or(ed.caret.min(ed.anchor), |p| p.0);
+    let before = at.checked_sub(1).and_then(|i| current_text(app, LayerId(ed.layer))?.chars().nth(i));
+    curly_quotes(before, s)
 }
 
 /// Alt+←/→: kern the pair before the caret by `by` (1/1000 em). No pair (caret at a text or line
@@ -464,10 +550,19 @@ pub fn handle_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
         };
         handled[k] = true;
         match ev {
-            egui::Event::Text(s) | egui::Event::Paste(s) => insert(app, s),
+            egui::Event::Text(s) => {
+                let s = as_typed(app, &ed, s);
+                insert(app, &s);
+            }
+            egui::Event::Paste(s) => insert(app, s),
             // A bare line break from the IME is the Enter key, which the key arm handles.
             egui::Event::Ime(egui::ImeEvent::Preedit { text: s, .. } | egui::ImeEvent::Commit(s)) if s == "\n" || s == "\r" => handled[k] = false,
             egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => ime_update(app, text, false),
+            // A quote the input method hands over on its own was typed; composed text stays as is.
+            egui::Event::Ime(egui::ImeEvent::Commit(s)) if s == "\"" || s == "'" => {
+                let s = as_typed(app, &ed, s);
+                ime_update(app, &s, true);
+            }
             egui::Event::Ime(egui::ImeEvent::Commit(s)) => ime_update(app, s, true),
             egui::Event::Ime(_) => {}
             egui::Event::Copy | egui::Event::Cut => {
@@ -537,7 +632,9 @@ pub fn handle_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
                     }
                     Key::Enter if m.command => commit(app),
                     Key::Enter => insert(app, "\n"),
-                    Key::Escape => commit(app),
+                    // Preferences › Type › Use ESC Key to Commit Text; off, Esc cancels.
+                    Key::Escape if app.session.prefs().type_.use_esc_to_commit => commit(app),
+                    Key::Escape => cancel(app),
                     Key::A if m.command => {
                         if let Some(e) = app.ui.text_edit.as_mut() {
                             e.anchor = 0;
@@ -574,6 +671,7 @@ pub fn handle_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
 /// End the editing session. A new layer left empty is deleted; a new layer is named after its text.
 pub fn commit(app: &mut PhotocraftApp) {
     let Some(ed) = app.ui.text_edit.take() else { return };
+    app.type_session = None;
     let Some(text) = current_text(app, LayerId(ed.layer)) else { return };
     if text.trim().is_empty() && ed.created {
         let _ = app.run("layer.delete", json!({"layer": ed.layer}));
@@ -732,25 +830,180 @@ pub fn styles(family: &str) -> Vec<String> {
 }
 
 /// Searchable font-family combo box.
-fn font_picker(ui: &mut egui::Ui, current: &mut String, width: f32) -> bool {
-    let mut changed = false;
-    let search_id = ui.id().with("font-search");
-    egui::ComboBox::from_id_salt("type-font").selected_text(current.as_str()).width(width).height(460.0).icon(crate::widgets::chevron_icon).show_ui(ui, |ui| {
-        let mut q: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
-        let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tl!("Search fonts")).desired_width(200.0));
-        if !r.has_focus() && q.is_empty() {
-            r.request_focus();
+fn font_picker(app: &mut PhotocraftApp, ui: &mut egui::Ui, current: &mut String, width: f32) -> bool {
+    let mut picked = None;
+    egui::ComboBox::from_id_salt("type-font")
+        .selected_text(shown_family(app, current, photocraft_text::cjk::ui_locale()))
+        .width(width)
+        .height(460.0)
+        .icon(crate::widgets::chevron_icon)
+        .show_ui(ui, |ui| picked = font_list(app, ui, "type-font", current, families()));
+    let changed = picked.is_some();
+    if let Some(f) = picked {
+        *current = f;
+    }
+    changed
+}
+
+/// The name the font menus show for `family`: its own in the system's language when Preferences ›
+/// Type › Show Font Names in English is off. The family stored in the layer never changes.
+pub(crate) fn shown_family(app: &PhotocraftApp, family: &str, locale: Option<&str>) -> String {
+    let Some(locale) = locale.filter(|l| !app.session.prefs().type_.show_font_names_in_english && !l.starts_with("en")) else {
+        return family.to_string();
+    };
+    // Reading a family's `name` table means opening its file: once per family.
+    static NAMES: std::sync::Mutex<std::collections::BTreeMap<(String, String), String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    names
+        .entry((locale.to_string(), family.to_string()))
+        .or_insert_with(|| {
+            let mut eng = photocraft_text::shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            eng.fonts.localized_family(family, locale).unwrap_or_else(|| family.to_string())
+        })
+        .clone()
+}
+
+/// The families the font menus start with (Preferences › Type › Number of Recent Fonts), newest
+/// first.
+fn recent_fonts<'a>(app: &PhotocraftApp, all: &'a [String]) -> Vec<&'a String> {
+    let stored = app.session.prefs().dialogs.get(RECENT_FONTS).and_then(serde_json::Value::as_array);
+    let n = app.session.prefs().type_.recent_fonts as usize;
+    stored.into_iter().flatten().filter_map(|v| all.iter().find(|f| v.as_str() == Some(f.as_str()))).take(n).collect()
+}
+
+fn remember_font(app: &mut PhotocraftApp, family: &str) {
+    let mut list: Vec<String> = app.session.prefs().dialogs.get(RECENT_FONTS).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    list.retain(|f| f != family);
+    list.insert(0, family.to_string());
+    list.truncate(50); // the most `type.recentFonts` can ask for
+    app.session.prefs.edit(|p| p.dialogs.insert(RECENT_FONTS.into(), json!(list)));
+}
+
+/// Preferences › Type › Font Preview Size: the sample's size in points (none when off).
+fn sample_size(preview: FontPreview) -> Option<f32> {
+    match preview {
+        FontPreview::Off => None,
+        FontPreview::Small => Some(12.0),
+        FontPreview::Medium => Some(16.0),
+        FontPreview::Large => Some(20.0),
+        FontPreview::ExtraLarge => Some(26.0),
+        FontPreview::Huge => Some(34.0),
+    }
+}
+
+/// "Sample" drawn in `family`, made once. `budget` limits how many are made in one frame, so
+/// scrolling through hundreds of fonts stays quick.
+fn font_sample(ctx: &egui::Context, family: &str, points: f32, budget: &mut usize) -> Option<egui::TextureHandle> {
+    let px = (points * ctx.pixels_per_point()).round().max(4.0) as u32;
+    let id = egui::Id::new(("font-sample", family, px));
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(t);
+    }
+    if *budget == 0 {
+        ctx.request_repaint();
+        return None;
+    }
+    *budget -= 1;
+    let style = photocraft_doc::text::CharStyle { font_family: family.into(), ..Default::default() };
+    let (w, h, alpha) = {
+        let mut eng = photocraft_text::shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        photocraft_text::glyphs::sample(&mut eng, &style, "Sample", px)
+    };
+    let pixels = alpha.into_iter().map(Color32::from_white_alpha).collect();
+    let tex = ctx.load_texture(format!("font-sample-{family}"), egui::ColorImage::new([w as usize, h as usize], pixels), egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+/// Width of the name column when the font menu shows samples.
+const FONT_NAME_W: f32 = 180.0;
+
+/// One family in a font menu: its name and, with a preview size, the sample in its own column.
+fn font_row(ui: &mut egui::Ui, family: &str, name: String, selected: bool, points: Option<f32>, budget: &mut usize) -> bool {
+    let Some(points) = points else { return ui.selectable_label(selected, name).clicked() };
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let width = (FONT_NAME_W + 12.0 + points * 4.5).max(ui.available_width());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, (points * 1.4 + 4.0).max(24.0)), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &name));
+    if ui.is_rect_visible(rect) {
+        if selected || resp.hovered() {
+            ui.painter().rect_filled(rect, t.radius_sm, if selected { t.accent_soft } else { t.hover });
         }
-        ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
-        let ql = q.to_lowercase();
-        for f in families().iter().filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql)) {
-            if ui.selectable_label(f == current, f).clicked() {
-                *current = f.clone();
-                changed = true;
-                ui.data_mut(|d| d.remove::<String>(search_id));
-            }
+        let column = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 0.0), egui::pos2(rect.left() + FONT_NAME_W, rect.bottom()));
+        let galley = ui.painter().layout_no_wrap(name, egui::TextStyle::Button.resolve(ui.style()), t.text);
+        ui.painter().with_clip_rect(column.intersect(ui.clip_rect())).galley(
+            egui::pos2(column.left(), column.center().y - galley.size().y / 2.0),
+            galley,
+            t.text,
+        );
+        if let Some(tex) = font_sample(ui.ctx(), family, points, budget) {
+            let size = tex.size_vec2() / ui.ctx().pixels_per_point();
+            let at = egui::Rect::from_min_size(egui::pos2(rect.left() + FONT_NAME_W + 12.0, rect.center().y - size.y / 2.0), size);
+            ui.painter().image(tex.id(), at, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), t.text);
         }
-    });
+    }
+    resp.clicked()
+}
+
+/// The body of a font menu: search, recent fonts, then every family. Returns the family picked,
+/// which also becomes the newest recent one.
+pub(crate) fn font_list(app: &mut PhotocraftApp, ui: &mut egui::Ui, salt: &str, current: &str, all: &[String]) -> Option<String> {
+    let search_id = egui::Id::new(("font-search", salt));
+    let mut q: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
+    let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tl!("Search fonts")).desired_width(200.0));
+    if !r.has_focus() && q.is_empty() {
+        r.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
+    let ql = q.to_lowercase();
+    let points = sample_size(app.session.prefs().type_.font_preview);
+    let locale = photocraft_text::cjk::ui_locale();
+    let mut budget = 12;
+    let mut picked = None;
+    let recent = if ql.is_empty() { recent_fonts(app, all) } else { Vec::new() };
+    for f in &recent {
+        if font_row(ui, f, shown_family(app, f, locale), f.as_str() == current, points, &mut budget) {
+            picked = Some((*f).clone());
+        }
+    }
+    if !recent.is_empty() {
+        ui.separator();
+    }
+    for f in all {
+        let name = shown_family(app, f, locale);
+        if (ql.is_empty() || f.to_lowercase().contains(&ql) || name.to_lowercase().contains(&ql)) && font_row(ui, f, name, f == current, points, &mut budget) {
+            picked = Some(f.clone());
+        }
+    }
+    if let Some(f) = &picked {
+        remember_font(app, f);
+        ui.data_mut(|d| d.remove::<String>(search_id));
+    }
+    picked
+}
+
+/// Preferences › Units & Rulers › Type: (shown value per stored point, suffix).
+fn type_unit(app: &PhotocraftApp) -> (f32, &'static str) {
+    let u = &app.session.prefs().units_and_rulers;
+    let dpi = app.session.active().map_or(72.0, |s| f64::from(s.doc.resolution_dpi));
+    let ppi = u.point_size.per_inch();
+    let (k, unit) = match u.type_units {
+        TypeUnit::Points => (1.0, "pt"),
+        TypeUnit::Pixels => (dpi / ppi, "px"),
+        TypeUnit::Millimeters => (25.4 / ppi, "mm"),
+    };
+    (if k.is_finite() && k > 1e-6 { k as f32 } else { 1.0 }, unit)
+}
+
+/// A type measure (size, leading, baseline shift, indent, spacing): stored in points, shown and
+/// typed in the type unit. True when it changed.
+pub(crate) fn type_field(app: &PhotocraftApp, ui: &mut egui::Ui, pt: &mut f32, range: std::ops::RangeInclusive<f32>, width: f32) -> bool {
+    let (k, unit) = type_unit(app);
+    let mut v = *pt * k;
+    let changed = crate::widgets::value_field(ui, &mut v, range.start() * k..=range.end() * k, unit, width).changed();
+    if changed {
+        *pt = v / k;
+    }
     changed
 }
 
@@ -833,7 +1086,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             app.ui.status_error = true;
         }
     }
-    if font_picker(ui, &mut fam, 170.0) {
+    if font_picker(app, ui, &mut fam, 170.0) {
         app.ui.tool_options.type_font = fam.clone();
         let st = styles(&fam);
         style = if st.contains(&style) { style } else { st.first().cloned().unwrap_or_else(|| "Regular".into()) };
@@ -848,7 +1101,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
     let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 22.0), egui::Sense::hover());
     crate::icons::paint(ui, r, "type", 13.0, t.icon);
-    if crate::widgets::value_field(ui, &mut size, 1.0..=1296.0, "pt", 66.0).changed() {
+    if type_field(app, ui, &mut size, 1.0..=1296.0, 66.0) {
         app.ui.tool_options.type_size = size;
         let k = shown_scale(app);
         apply(app, ui.ctx(), json!({"size": size / k}));
@@ -917,7 +1170,8 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             {
                 commit(app);
             }
-            if crate::icons::button(ui, "ban", 24.0, false, tl!("Cancel any current edits (Esc)")).clicked() {
+            let cancel_tip = if app.session.prefs().type_.use_esc_to_commit { tl!("Cancel any current edits") } else { tl!("Cancel any current edits (Esc)") };
+            if crate::icons::button(ui, "ban", 24.0, false, cancel_tip).clicked() {
                 cancel(app);
             }
         });
@@ -1050,6 +1304,12 @@ fn num_field(ui: &mut egui::Ui, label: &str, tip: &str, v: f32, range: std::ops:
     out
 }
 
+/// [`num_field`] for a type measure in points, shown in the type unit.
+fn type_num(app: &PhotocraftApp, ui: &mut egui::Ui, label: &str, tip: &str, pt: f32, range: std::ops::RangeInclusive<f32>, width: f32) -> Option<f32> {
+    let (k, unit) = type_unit(app);
+    num_field(ui, label, tip, pt * k, range.start() * k..=range.end() * k, unit, width).map(|v| v / k)
+}
+
 /// Photoshop's paragraph alignment glyphs: four text lines whose widths/offsets show the mode
 /// (justify variants run full width, with the last line placed left/centre/right).
 fn align_glyph(p: &egui::Painter, r: egui::Rect, a: photocraft_doc::text::TextAlign, c: Color32) {
@@ -1138,7 +1398,7 @@ fn type_sections(app: &mut PhotocraftApp, ui: &mut egui::Ui, character: bool, pa
         let w = field_width(full, 2, LABEL_W);
         let mut fam = c.font_family.clone();
         row(ui, &mut |ui| {
-            if font_picker(ui, &mut fam, full) {
+            if font_picker(app, ui, &mut fam, full) {
                 app.ui.tool_options.type_font = fam.clone();
                 let st = styles(&fam);
                 let style = if st.contains(&c.font_style) { c.font_style.clone() } else { st.first().cloned().unwrap_or_else(|| tl!("Regular").into()) };
@@ -1155,12 +1415,12 @@ fn type_sections(app: &mut PhotocraftApp, ui: &mut egui::Ui, character: bool, pa
         });
         row(ui, &mut |ui| {
             let k = shown_scale(app);
-            if let Some(v) = num_field(ui, "tT", "Font size", c.size_pt * k, 0.1..=1296.0, "pt", w) {
+            if let Some(v) = type_num(app, ui, "tT", "Font size", c.size_pt * k, 0.1..=1296.0, w) {
                 app.ui.tool_options.type_size = v;
                 apply(app, ui.ctx(), json!({"size": v / k}));
             }
             let lead = c.leading_pt.unwrap_or(c.size_pt * para.auto_leading.max(0.01)) * k;
-            if let Some(v) = num_field(ui, "A↕", "Leading (set to the font size × auto-leading when Auto)", lead, 0.1..=5000.0, "pt", w) {
+            if let Some(v) = type_num(app, ui, "A↕", "Leading (set to the font size × auto-leading when Auto)", lead, 0.1..=5000.0, w) {
                 apply(app, ui.ctx(), json!({"leading": v / k}));
             }
         });
@@ -1186,7 +1446,7 @@ fn type_sections(app: &mut PhotocraftApp, ui: &mut egui::Ui, character: bool, pa
             }
         });
         row(ui, &mut |ui| {
-            if let Some(v) = num_field(ui, "Aª", "Baseline shift", c.baseline_shift_pt, -1296.0..=1296.0, "pt", w) {
+            if let Some(v) = type_num(app, ui, "Aª", "Baseline shift", c.baseline_shift_pt, -1296.0..=1296.0, w) {
                 apply(app, ui.ctx(), json!({"baselineShift": v}));
             }
             // Colour: label + a swatch filling the rest of the second column.
@@ -1293,23 +1553,23 @@ fn type_sections(app: &mut PhotocraftApp, ui: &mut egui::Ui, character: bool, pa
         });
         ui.add_space(ROW_GAP);
         row(ui, &mut |ui| {
-            if let Some(v) = num_field(ui, "→|", "Indent left margin", para.start_indent_pt, -1296.0..=1296.0, "pt", w) {
+            if let Some(v) = type_num(app, ui, "→|", "Indent left margin", para.start_indent_pt, -1296.0..=1296.0, w) {
                 apply(app, ui.ctx(), json!({"startIndent": v}));
             }
-            if let Some(v) = num_field(ui, "|←", "Indent right margin", para.end_indent_pt, -1296.0..=1296.0, "pt", w) {
+            if let Some(v) = type_num(app, ui, "|←", "Indent right margin", para.end_indent_pt, -1296.0..=1296.0, w) {
                 apply(app, ui.ctx(), json!({"endIndent": v}));
             }
         });
         row(ui, &mut |ui| {
-            if let Some(v) = num_field(ui, "¶→", "Indent first line", para.first_line_indent_pt, -1296.0..=1296.0, "pt", w) {
+            if let Some(v) = type_num(app, ui, "¶→", "Indent first line", para.first_line_indent_pt, -1296.0..=1296.0, w) {
                 apply(app, ui.ctx(), json!({"firstLineIndent": v}));
             }
         });
         row(ui, &mut |ui| {
-            if let Some(v) = num_field(ui, "↑¶", "Add space before paragraph", para.space_before_pt, 0.0..=1296.0, "pt", w) {
+            if let Some(v) = type_num(app, ui, "↑¶", "Add space before paragraph", para.space_before_pt, 0.0..=1296.0, w) {
                 apply(app, ui.ctx(), json!({"spaceBefore": v}));
             }
-            if let Some(v) = num_field(ui, "¶↓", "Add space after paragraph", para.space_after_pt, 0.0..=1296.0, "pt", w) {
+            if let Some(v) = type_num(app, ui, "¶↓", "Add space after paragraph", para.space_after_pt, 0.0..=1296.0, w) {
                 apply(app, ui.ctx(), json!({"spaceAfter": v}));
             }
         });
@@ -1387,12 +1647,38 @@ fn type_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Cancel the editing session: undo it back to where it started (removes a new layer).
+/// Cancel the editing session: the text goes back to what it was when the session started, and a
+/// layer the session made is removed.
 pub fn cancel(app: &mut PhotocraftApp) {
     let Some(ed) = app.ui.text_edit.take() else { return };
-    let coalesced = app.session.active().is_some_and(|s| s.coalesce.as_deref() == Some(ed.session.as_str()));
-    if coalesced {
-        let _ = app.run("edit.undo", json!({}));
+    let start = app.type_session.take().filter(|(key, _)| *key == ed.session).map(|(_, doc)| doc);
+    let Some(start) = start.filter(|d| app.session.active().is_some_and(|s| s.doc.id == d.id)) else {
+        // A session set up from outside (the control channel): take back its latest step.
+        if app.session.active().is_some_and(|s| s.coalesce.as_deref() == Some(ed.session.as_str())) {
+            let _ = app.run("edit.undo", json!({}));
+        }
+        return;
+    };
+    // Undo the session's own steps, newest first, as long as the start is still in History…
+    for _ in 0..app.session.active().map_or(0, |s| s.history.past_len()) {
+        let more = app.session.active().is_some_and(|s| {
+            !Arc::ptr_eq(&s.doc, &start)
+                && s.history.undo_label().is_some_and(|l| TYPE_STEPS.contains(&l))
+                && (0..s.history.past_len()).any(|i| s.history.state(i).is_some_and(|d| Arc::ptr_eq(&d, &start)))
+        });
+        if !more || app.run("edit.undo", json!({})).is_err() {
+            break;
+        }
+    }
+    // …and where other edits came between, put back just the text.
+    let id = LayerId(ed.layer);
+    if start.layer(id).is_none() {
+        if current_text(app, id).is_some() {
+            let _ = app.run("layer.delete", json!({"layer": ed.layer}));
+        }
+    } else if let Err(e) = photocraft_engine::type_cmds::restore_text_layer(&mut app.session, &start, id) {
+        app.ui.status = e.to_string();
+        app.ui.status_error = true;
     }
 }
 

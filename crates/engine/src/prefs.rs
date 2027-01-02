@@ -94,7 +94,7 @@ choice!(CheckerColors { Light = "light", Medium = "medium", Dark = "dark", Red =
 choice!(LineStyle { Lines = "lines", Dashed = "dashedLines", Dots = "dots" } default Lines);
 choice!(TextEngine { Modern = "modern", EastAsian = "eastAsian", WorldReady = "worldReady" } default WorldReady);
 choice!(FontPreview { Off = "off", Small = "small", Medium = "medium", Large = "large", ExtraLarge = "extraLarge", Huge = "huge" } default Medium);
-choice!(RawColorSpace { Srgb = "srgb", AdobeRgb = "adobeRgb", ProPhoto = "proPhoto", DisplayP3 = "displayP3" } default AdobeRgb);
+choice!(RawColorSpace { Srgb = "srgb", AdobeRgb = "adobeRgb", ProPhoto = "proPhoto", DisplayP3 = "displayP3" } default ProPhoto);
 choice!(RawDepth { Eight = "8", Sixteen = "16" } default Sixteen);
 choice!(RawSharpen { None = "none", Screen = "screen", Glossy = "glossy", Matte = "matte" } default None);
 
@@ -350,6 +350,25 @@ impl Default for FileHandling {
             recent_file_count: 20,
             recent_files: Vec::new(),
         }
+    }
+}
+
+impl FileHandling {
+    /// `ext` in the case a file PhotoCraft names gets ("Use Lower Case"). Never applied to a name
+    /// the user typed or to a file's existing path.
+    pub fn cased_extension(&self, ext: &str) -> String {
+        if self.lowercase_extension { ext.to_ascii_lowercase() } else { ext.to_ascii_uppercase() }
+    }
+
+    /// A saved PSD/PSB carries no real merged picture ("Maximize Compatibility: Never"). "Ask"
+    /// counts as "Always" wherever nothing can ask.
+    pub fn psd_blank_composite(&self) -> bool {
+        self.maximize_psd_compatibility == Ask::Never
+    }
+
+    /// A saved PSD/PSB carries the preview thumbnail ("Image Previews", "Ask" as above).
+    pub fn psd_thumbnail(&self) -> bool {
+        self.image_previews != Ask::Never
     }
 }
 
@@ -684,9 +703,10 @@ pub struct RawDefaults {
 impl Default for RawDefaults {
     fn default() -> Self {
         Self {
-            color_space: RawColorSpace::AdobeRgb,
+            // What opening a raw does without these: 16-bit ProPhoto at 72 ppi.
+            color_space: RawColorSpace::ProPhoto,
             bit_depth: RawDepth::Sixteen,
-            resolution: 300.0,
+            resolution: 72.0,
             sharpen_for: RawSharpen::None,
             open_as_smart_object: false,
             apply_auto_tone: false,
@@ -813,61 +833,20 @@ pub const SECTIONS: [(&str, &str); 18] = [
 /// preference is read anywhere outside `prefs.rs`, and while an unlisted one is read nowhere.
 pub const HIDDEN_UNTIL_IMPLEMENTED: &[&str] = &[
     "general.colorPicker",
-    "general.beepWhenDone",
-    "general.exportClipboard",
-    "general.resizeImageDuringPlace",
-    "general.alwaysCreateSmartObjectsWhenPlacing",
-    "general.animatedZoom",
     "general.zoomResizesWindows",
-    "interface.showChannelsInColor",
-    "interface.dynamicColorSliders",
-    "workspace.autoCollapseIconPanels",
-    "workspace.autoShowHiddenPanels",
     "workspace.openDocumentsAsTabs",
     "workspace.enableFloatingDocumentWindowDocking",
-    "workspace.largeTabs",
-    "workspace.enableNarrowOptionsBar",
-    "tools.zoomClickedPointToCenter",
-    "tools.enableFlickPanning",
-    "tools.varyRoundBrushHardnessOnHud",
-    "tools.showTransformationValues",
-    "tools.doubleClickLayerMaskLaunchesSelectAndMask",
-    "fileHandling.imagePreviews",
-    "fileHandling.lowercaseExtension",
+    // A save on a worker would have to hold up closing, quitting, revert and every command
+    // that writes files until it lands, or a failed one could lose the document.
     "fileHandling.saveInBackground",
-    "fileHandling.ignoreExifProfileTag",
-    "fileHandling.maximizePsdCompatibility",
     "performance.cacheLevels",
     "performance.effectCacheMb",
-    "performance.legacyCompositing",
     "scratchDisks.disks",
-    "cursors.brushPreviewColor",
-    "unitsAndRulers.typeUnits",
-    "unitsAndRulers.columnWidth",
-    "unitsAndRulers.gutter",
-    "unitsAndRulers.printResolution",
-    "unitsAndRulers.screenResolution",
     "plugIns.showExtensionPanels",
     "plugIns.allowScriptsToConnect",
     "plugIns.generatorEnabled",
-    "type.smartQuotes",
-    "type.missingGlyphProtection",
-    "type.showFontNamesInEnglish",
-    "type.useEscToCommit",
     "type.textEngine",
-    "type.fontPreview",
-    "type.fillNewTypeLayersWithPlaceholder",
-    "type.recentFonts",
-    "enhancedControls.scrubbySliderAcceleration",
-    "enhancedControls.touchGestures",
-    "enhancedControls.zoomWithTrackpadPinch",
     "enhancedControls.rotateViewWithTrackpad",
-    "rawDefaults.colorSpace",
-    "rawDefaults.bitDepth",
-    "rawDefaults.resolution",
-    "rawDefaults.sharpenFor",
-    "rawDefaults.openAsSmartObject",
-    "rawDefaults.applyAutoTone",
     // Agent access is governed by the launch flags (`--control`, the automation roots), not
     // by these yet.
     "integrations.allowAgentControl",
@@ -1103,6 +1082,31 @@ impl Preferences {
     }
 }
 
+// ------------------------------------------------------------------ versions
+
+/// The layout version of a saved preferences document.
+pub const PREFS_VERSION: u64 = 2;
+
+/// Bring a saved preferences document up to [`PREFS_VERSION`], once. Version 1 saved Camera Raw
+/// Defaults that nothing read and nobody could see (Adobe RGB, 300 ppi), while raws always opened
+/// in ProPhoto at 72 ppi: those two move to what really happened. A value chosen afterwards is
+/// saved with the new version and stays.
+pub fn migrate(v: &mut Value) {
+    let Some(m) = v.as_object_mut() else { return };
+    if m.get("version").and_then(Value::as_u64).unwrap_or(1) >= PREFS_VERSION {
+        return;
+    }
+    if let Some(raw) = m.get_mut("rawDefaults").and_then(Value::as_object_mut) {
+        if raw.get("colorSpace").and_then(Value::as_str) == Some("adobeRgb") {
+            raw.insert("colorSpace".into(), json!("proPhoto"));
+        }
+        if raw.get("resolution").and_then(Value::as_f64) == Some(300.0) {
+            raw.insert("resolution".into(), json!(72.0));
+        }
+    }
+    m.insert("version".into(), json!(PREFS_VERSION));
+}
+
 // ------------------------------------------------------------------ keymap file
 
 /// The preferences keys that make up the user keymap, which the desktop app also keeps in its own
@@ -1288,6 +1292,7 @@ impl Session {
         }
         photocraft_compose::set_effect_cache_budget(budget << 20);
         crate::plugin_cmds::sync_prefs(self);
+        crate::type_cmds::sync_prefs(self);
     }
 
     /// Everything persisted as one JSON document: the preferences plus `colorSettings`.
@@ -1300,7 +1305,7 @@ impl Session {
         let mut v = self.prefs().to_json();
         if let Value::Object(m) = &mut v {
             m.insert("colorSettings".into(), serde_json::to_value(&self.color.settings).unwrap_or(Value::Null));
-            m.insert("version".into(), json!(1));
+            m.insert("version".into(), json!(PREFS_VERSION));
             m.insert("presets".into(), self.presets.to_json(self));
         }
         v
@@ -1310,6 +1315,7 @@ impl Session {
     /// defaults and unknown keys are ignored, so files from older and newer versions load.
     pub fn load_prefs_json(&mut self, s: &str) -> std::result::Result<(), String> {
         let mut v: Value = serde_json::from_str(s).map_err(|e| format!("preferences: {e}"))?;
+        migrate(&mut v);
         let color = v.as_object_mut().and_then(|m| m.remove("colorSettings"));
         let presets = v.as_object_mut().and_then(|m| m.remove("presets"));
         let prefs: Preferences = serde_json::from_value(v).map_err(|e| format!("preferences: {e}"))?;

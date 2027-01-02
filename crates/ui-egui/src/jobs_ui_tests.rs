@@ -272,3 +272,40 @@ fn templates_open_untitled_in_the_background() {
     assert_eq!((st.doc.name.as_str(), st.path.as_deref()), ("Untitled-1", None));
     assert_eq!(h.state().ui.recent_files.first().map(String::as_str), Some("/tmp/photocraft-test/card.psdt"));
 }
+
+/// Preferences › General › Beep When Done: a job that showed its progress beeps once when it
+/// ends; off, a quick one, or a cancelled one stays silent.
+#[test]
+fn a_long_job_beeps_when_done_only_when_asked() {
+    for (on, long, cancelled) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let beeps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = beeps.clone();
+        let services = crate::Services { beep: Some(Box::new(move || _ = n.fetch_add(1, Ordering::SeqCst))), ..Default::default() };
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
+        app.session.execute("file.new", json!({"width": 8, "height": 8})).unwrap();
+        app.session.execute("prefs.set", json!({"values": {"general.beepWhenDone": on}})).unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let job = slow_job(&mut app, &gate);
+        if long {
+            std::thread::sleep(Duration::from_millis(super::DIALOG_DELAY_MS as u64 + 60));
+        }
+        if cancelled {
+            crate::jobs_ui::cancel(&mut app, job);
+        }
+        gate.store(true, Ordering::Relaxed);
+        let ctx = egui::Context::default();
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            crate::jobs_ui::tick(&mut app, &ctx);
+            if !app.session.has_jobs() {
+                break;
+            }
+            assert!(Instant::now() < until, "the job never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A cancelled job's event arrives with the next poll.
+        crate::jobs_ui::tick(&mut app, &ctx);
+        let want = usize::from(on && long && !cancelled);
+        assert_eq!(beeps.load(Ordering::SeqCst), want, "on={on} long={long} cancelled={cancelled}");
+    }
+}

@@ -1162,6 +1162,32 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
     painter.circle_stroke(c, 5.0, Stroke::new(0.5, Color32::BLACK));
     painter.line_segment([c - vec2(8.0, 0.0), c + vec2(8.0, 0.0)], Stroke::new(1.0, Color32::WHITE));
     painter.line_segment([c - vec2(0.0, 8.0), c + vec2(0.0, 8.0)], Stroke::new(1.0, Color32::WHITE));
+    gesture_values(app, painter.ctx(), t, pv);
+}
+
+/// Show Transformation Values: beside the pointer while a handle, the box or its rotation is
+/// dragged: the size, the distance moved or the angle.
+fn gesture_values(app: &PhotocraftApp, ctx: &egui::Context, t: &TransformSession, pv: &TransformPreview) {
+    use crate::tool_feedback::length;
+    let Some(g) = &pv.gesture else { return };
+    let Some(at) = ctx.pointer_latest_pos() else { return };
+    if !crate::tool_feedback::shows_values(app) {
+        return;
+    }
+    let side = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+    let [a, b, _, d] = t.quad;
+    let id = "transform-readout";
+    match g.hit {
+        Hit::Corner(_) | Hit::Edge(_) => {
+            crate::canvas::draw_readout(ctx, id, at, ["W:", "H:"], [length(app, side(a, b), false), length(app, side(a, d), true)]);
+        }
+        Hit::Inside => {
+            let from = g.quad0[0];
+            crate::canvas::draw_readout(ctx, id, at, ["ΔX:", "ΔY:"], [length(app, a[0] - from[0], false), length(app, a[1] - from[1], true)]);
+        }
+        Hit::Outside => crate::canvas::draw_readout(ctx, id, at, ["A:"], [format!("{:.1}°", readout(t).2)]),
+        Hit::Pivot => {}
+    }
 }
 
 /// Warp preview (the moving pixels on a fine textured mesh) plus the control mesh. Patch

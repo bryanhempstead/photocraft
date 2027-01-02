@@ -388,13 +388,17 @@ impl Layouter {
         Self { lcx: LayoutContext::new(), optical: crate::optical::Cache::default() }
     }
 
-    pub fn layout(&mut self, fonts: &mut FontDb, t: &TextLayer, dpi: f32) -> TextLayout {
+    /// `protect`: characters a style's font lacks are drawn with a fallback font.
+    pub fn layout(&mut self, fonts: &mut FontDb, t: &TextLayer, dpi: f32, protect: bool) -> TextLayout {
         let k = if dpi > 0.0 { dpi / 72.0 } else { 1.0 };
         let runs = t.char_runs();
         let paras = t.paragraph_runs();
         let vertical = t.orientation == Orientation::Vertical;
         let mut out = TextLayout { px_per_pt: k, vertical, ..Default::default() };
         // Resolve families (PostScript names from PSDs, unknown families).
+        // Per run: whether other fonts may fill in for the run's family. Without protection only
+        // for a family that isn't there at all (a missing font is substituted either way).
+        let mut fill = Vec::with_capacity(runs.len());
         for r in &runs {
             let mut s = r.style.clone();
             if let Some(ps) = s.postscript_name.clone() {
@@ -406,6 +410,7 @@ impl Layouter {
                     s.italic = f.italic;
                 }
             }
+            fill.push(protect || s.font_family.is_empty() || !fonts.has_family(&s.font_family));
             out.styles.push(s);
         }
         let run_starts: Vec<usize> = runs
@@ -474,7 +479,7 @@ impl Layouter {
                 // Paragraph-start style as the default (covers the direction mark and empty
                 // paragraphs), then every run piece intersecting this paragraph.
                 let si0 = style_at(prange.start);
-                for p in style_props(&out.styles[si0], k, &fallback, si0 as u32) {
+                for p in style_props(&out.styles[si0], k, &fallback, si0 as u32, fill.get(si0) != Some(&false)) {
                     b.push_default(p);
                 }
                 for (ri, st) in out.styles.iter().enumerate() {
@@ -484,7 +489,7 @@ impl Layouter {
                         continue;
                     }
                     let range = (a - prange.start + prefix.len())..(z - prange.start + prefix.len());
-                    for p in style_props(st, k, &fallback, ri as u32) {
+                    for p in style_props(st, k, &fallback, ri as u32, fill.get(ri) != Some(&false)) {
                         b.push(p, range.clone());
                     }
                     if vertical {
@@ -1039,19 +1044,21 @@ fn feature_list(st: &CharStyle) -> Vec<String> {
     feats
 }
 
-fn style_props(st: &CharStyle, k: f32, fallback: &[String], idx: u32) -> Vec<StyleProperty<'static, RunBrush>> {
+fn style_props(st: &CharStyle, k: f32, fallback: &[String], idx: u32, fill: bool) -> Vec<StyleProperty<'static, RunBrush>> {
     let px = (st.size_pt * k).max(0.01);
     let mut fam: Vec<String> = Vec::new();
     if !st.font_family.is_empty() {
         fam.push(quote(&st.font_family));
     }
     // Serif runs fall back to a Mincho face for Japanese (craft-fonts), others to a Gothic one.
-    if crate::craft_fonts::is_serif_family(&st.font_family) {
-        fam.extend(crate::craft_fonts::mincho_first(fallback).iter().map(|f| quote(f)));
-    } else {
-        fam.extend(fallback.iter().map(|f| quote(f)));
+    if fill {
+        if crate::craft_fonts::is_serif_family(&st.font_family) {
+            fam.extend(crate::craft_fonts::mincho_first(fallback).iter().map(|f| quote(f)));
+        } else {
+            fam.extend(fallback.iter().map(|f| quote(f)));
+        }
+        fam.push("sans-serif".into());
     }
-    fam.push("sans-serif".into());
     let feats = feature_list(st);
     let vars: Vec<String> = st.variations.iter().filter(|v| v.axis.len() == 4 && v.axis.is_ascii()).map(|v| format!("\"{}\" {}", v.axis, v.value)).collect();
     vec![

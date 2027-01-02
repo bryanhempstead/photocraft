@@ -96,6 +96,8 @@ pub struct GpuCanvas {
     tile: u32,
     high: HighPolicy,
     health: photocraft_gpu::DeviceHealth,
+    /// Preferences › Performance › Legacy Compositing: pixels come from the CPU compositor.
+    legacy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Can `adapter` use `Rgba16Float` as a sampled, filtered, render-target and copy texture?
@@ -129,7 +131,7 @@ impl GpuCanvas {
         res.health = health.clone();
         rs.renderer.write().callback_resources.insert(res);
         log::info!("gpu canvas: target {:?}, max texture {max}, tile {tile}, 16F canvas {high:?}", rs.target_format);
-        Self { rs: rs.clone(), tile, high, health }
+        Self { rs: rs.clone(), tile, high, health, legacy: Default::default() }
     }
 
     /// The device's health flag (shared with the wgpu compositor and the paint callback).
@@ -240,7 +242,7 @@ impl GpuCanvas {
     /// Whether [`GpuCanvas::composite`] would draw `doc` with the wgpu compositor (rather than
     /// fall back to the CPU compositor).
     pub fn supports(&self, doc: &photocraft_doc::Document) -> bool {
-        if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some() || doc.size.width == 0 || doc.size.height == 0 {
+        if self.legacy() || std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some() || doc.size.width == 0 || doc.size.height == 0 {
             return false;
         }
         let r = self.rs.renderer.read();
@@ -327,6 +329,16 @@ impl GpuCanvas {
         self.upload_rect(doc, [r.x0 as u32, r.y0 as u32], [r.width(), r.height()], &texels(format, &buf.px))
     }
 
+    /// Legacy Compositing on: the CPU compositor (the reference) renders the document and the
+    /// GPU only draws the result.
+    pub fn set_legacy(&self, on: bool) {
+        self.legacy.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn legacy(&self) -> bool {
+        self.legacy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Composite `region` of `doc` with the wgpu compositor straight into its display texture
     /// (no CPU pixels, no upload of the composite). `encode_srgb` stores the sRGB encoding of the
     /// composite (linear documents, see `photocraft_engine::display_color`). Returns `Err` when the
@@ -342,6 +354,9 @@ impl GpuCanvas {
         let size = [doc.size.width, doc.size.height];
         if size[0] == 0 || size[1] == 0 {
             return Err(photocraft_gpu::Unsupported("empty document".into()));
+        }
+        if self.legacy() {
+            return Err(photocraft_gpu::Unsupported("Legacy Compositing is on".into()));
         }
         if std::env::var_os("PHOTOCRAFT_CPU_COMPOSE").is_some() {
             return Err(photocraft_gpu::Unsupported("disabled by PHOTOCRAFT_CPU_COMPOSE".into()));

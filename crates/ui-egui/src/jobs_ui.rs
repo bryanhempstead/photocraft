@@ -139,6 +139,14 @@ fn on_event(app: &mut PhotocraftApp, e: JobEvent) {
         JobOutcome::Failed(err) => json!({"ok": false, "error": err}),
         JobOutcome::Cancelled => json!({"ok": false, "error": "cancelled"}),
     };
+    // Preferences › General › Beep When Done: for a job long enough to have shown its progress.
+    if !matches!(e.outcome, JobOutcome::Cancelled)
+        && app.session.prefs().general.beep_when_done
+        && app.session.jobs_with_recent().iter().any(|j| j.id == e.id && j.elapsed_ms >= DIALOG_DELAY_MS)
+        && let Some(beep) = app.services.beep.as_mut()
+    {
+        beep();
+    }
     app.jobs.waiters.retain(|(job, tx)| {
         if *job == e.id {
             let _ = tx.send(reply.clone());

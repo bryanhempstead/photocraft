@@ -110,6 +110,7 @@ pub mod preset_files_ui;
 pub mod preset_panels;
 pub mod props_layout;
 pub mod proxy;
+pub mod psd_options_ui;
 pub mod puppet_ui;
 pub mod quick_pick;
 pub mod quick_save_ui;
@@ -180,11 +181,24 @@ pub struct ExportSettings {
     /// Export As starts at Metadata: None, since the packet can carry the text of every type
     /// layer and one id per placed document (#647).
     pub xmp_all: bool,
+    /// PSD/PSB: "Maximize Compatibility" off (a white merged picture).
+    pub psd_blank_composite: bool,
+    /// PSD/PSB: write the image preview thumbnail.
+    pub psd_thumbnail: bool,
 }
 
 impl Default for ExportSettings {
     fn default() -> Self {
-        ExportSettings { jpeg_quality: None, webp_lossless: true, webp_quality: None, jxl_quality: None, tiff_layers: true, xmp_all: true }
+        ExportSettings {
+            jpeg_quality: None,
+            webp_lossless: true,
+            webp_quality: None,
+            jxl_quality: None,
+            tiff_layers: true,
+            xmp_all: true,
+            psd_blank_composite: false,
+            psd_thumbnail: false,
+        }
     }
 }
 
@@ -243,6 +257,8 @@ pub type AppendTextFn = Box<dyn FnMut(&str, &str) -> Result<(), String>>;
 pub type OsEventsFn = Box<dyn FnMut() -> Vec<OsEvent>>;
 /// Where the OS pointer is now, in egui points within the window; `None` when unknown.
 pub type CursorPosFn = Box<dyn FnMut(&egui::Context) -> Option<egui::Pos2>>;
+/// Play the system alert sound.
+pub type BeepFn = Box<dyn FnMut()>;
 
 /// Platform services injected by the app binary (file dialogs, codecs), keeping this crate free of
 /// I/O dependencies.
@@ -309,6 +325,8 @@ pub struct Services {
     pub read_displays: Option<monitor_status::ReadDisplaysFn>,
     /// The macOS menu bar, when the desktop app installed one; the in-window menus are hidden then.
     pub native_menu: Option<native_menu::NativeMenu>,
+    /// The system beep, for Preferences › General › Beep When Done (`None`: silent).
+    pub beep: Option<BeepFn>,
 }
 
 pub struct PhotocraftApp {
@@ -426,6 +444,8 @@ pub struct PhotocraftApp {
     pub(crate) pattern_panel: pattern_fill_ui::PatternPanel,
     pub(crate) text_shape: text_shape_ui::TextShapePanel,
     pub(crate) clothing: Option<Box<clothing_ui::Studio>>,
+    /// The document as it was when the type edit session of that key started (type_tool Cancel).
+    pub(crate) type_session: Option<(String, std::sync::Arc<Document>)>,
     /// How the text being edited is bent, for the caret (see [`Self::type_layout`]).
     pub(crate) type_bend: Option<((u64, u64, u64), Option<photocraft_text::warp::Warp>)>,
     /// Filter › Camera Raw Filter dialog (camera_raw_ui).
@@ -469,6 +489,8 @@ pub struct PhotocraftApp {
     pub(crate) discard: Option<discard_ui::Prompt>,
     /// A Save As to a layered TIFF parked behind the TIFF Options prompt (see `tiff_options_ui`).
     pub(crate) tiff_options: Option<tiff_options_ui::Prompt>,
+    /// A PSD save parked behind Photoshop Format Options (see `psd_options_ui`).
+    pub(crate) psd_options: Option<psd_options_ui::Prompt>,
     /// Set once the user has agreed to quit, so the resulting close request goes through.
     pub(crate) allow_close: bool,
     /// Pen pressure/tilt from the platform (see `stylus`).
@@ -554,6 +576,7 @@ impl PhotocraftApp {
             pattern_panel: Default::default(),
             text_shape: Default::default(),
             clothing: None,
+            type_session: None,
             type_bend: None,
             camera_raw: None,
             wide_angle: None,
@@ -565,6 +588,7 @@ impl PhotocraftApp {
             prefs_rt: Default::default(),
             discard: None,
             tiff_options: None,
+            psd_options: None,
             allow_close: false,
             stylus: Default::default(),
             background_jobs: false,
@@ -786,7 +810,8 @@ impl PhotocraftApp {
             return Ok(Vec::new());
         }
         let import = self.services.import.as_ref().ok_or("no importer configured")?;
-        let (doc, warnings) = import(name, bytes)?;
+        let (mut doc, mut warnings) = import(name, bytes)?;
+        warnings.extend(photocraft_engine::file_cmds::apply_open_prefs(self.session.prefs(), name, bytes, &mut doc));
         // Edit › Color Settings policies apply on open; mismatches can ask what to do.
         // No path yet: a bare name isn't a location to save back to (`open_file` sets the path).
         let (_, color) = self.session.open_document(doc, None);
@@ -827,7 +852,8 @@ impl PhotocraftApp {
     /// events and no Color Settings policy (which may read user-configured profile paths).
     fn import_automation_document(&mut self, name: &str, bytes: &[u8]) -> Result<Vec<String>, String> {
         let import = self.services.import.as_ref().ok_or("no importer configured")?;
-        let (doc, warnings) = import(name, bytes)?;
+        let (mut doc, mut warnings) = import(name, bytes)?;
+        warnings.extend(photocraft_engine::file_cmds::apply_open_prefs(self.session.prefs(), name, bytes, &mut doc));
         // The caller records the path it read from.
         self.session.add_document(doc, None);
         self.sync_views();
@@ -869,7 +895,9 @@ impl PhotocraftApp {
         }
         let st = self.session.active().ok_or("no document")?;
         // Documents are named after their file ("cat.png"): suggest "cat.psd", not "cat.png.psd".
-        let suggested = st.path.clone().unwrap_or_else(|| format!("{}.psd", st.doc.name.rsplit_once('.').map_or(st.doc.name.as_str(), |(stem, _)| stem)));
+        // An existing path is kept as it is; only a suggested name takes the extension's case.
+        let ext = self.session.prefs().file_handling.cased_extension("psd");
+        let suggested = st.path.clone().unwrap_or_else(|| format!("{}.{ext}", st.doc.name.rsplit_once('.').map_or(st.doc.name.as_str(), |(stem, _)| stem)));
         let path = match path {
             Some(p) => p,
             None => self.services.pick_save.as_mut().and_then(|f| f(&suggested)).ok_or("cancelled")?,
@@ -880,7 +908,12 @@ impl PhotocraftApp {
             tiff_options_ui::park(self, path.clone());
             return Ok((path, Vec::new()));
         }
-        self.write_document(path, &ExportSettings::default())
+        // "Ask" for PSD compatibility or previews does the same.
+        if psd_options_ui::park(self, &path, false) {
+            return Ok((path, Vec::new()));
+        }
+        let settings = psd_options_ui::settings(self);
+        self.write_document(path, &settings)
     }
 
     /// Encodes the active document with `settings` and writes it to `path`, which becomes the
@@ -912,13 +945,14 @@ impl PhotocraftApp {
     /// picker or ambient writer is reachable from this path. Returns the path
     /// written and the export warnings (also shown to the user).
     pub fn save_automation(&mut self, path: Option<String>) -> Result<(String, Vec<String>), String> {
+        let settings = psd_options_ui::settings(self);
         let state = self.session.active().ok_or("no document")?;
         // As File › Save: without `path` only a layered file is written back (#416).
         let target = path
             .or_else(|| state.path.clone().filter(|p| photocraft_engine::file_cmds::saves_in_place(p)))
             .ok_or("pass `path`: a save without one writes back only to the document's own PSD, PSB or .pcraft file")?;
         let export = self.services.export.as_ref().ok_or("no exporter configured")?;
-        let (bytes, warnings) = export(&state.doc, &target, &ExportSettings::default())?;
+        let (bytes, warnings) = export(&state.doc, &target, &settings)?;
         let write = self.services.automation_write.as_mut().ok_or("automation write authority is not configured")?;
         write(&target, &bytes)?;
         if let Some(state) = self.session.active_mut() {
@@ -1124,6 +1158,7 @@ impl eframe::App for PhotocraftApp {
         jobs_ui::dialog(self, &ctx);
         discard_ui::show(self, &ctx);
         tiff_options_ui::show(self, &ctx);
+        psd_options_ui::show(self, &ctx);
         distort_ui::show(self, &ctx);
         camera_raw_ui::show(self, &ctx);
         wide_angle_ui::show(self, &ctx);
@@ -1447,8 +1482,15 @@ fn clip_signature(w: u32, h: u32, px: &[u8]) -> u64 {
 }
 
 impl PhotocraftApp {
-    /// Mirror the session clipboard onto the OS clipboard (RGBA8).
+    /// Mirror the session clipboard onto the OS clipboard (RGBA8), unless Preferences › General
+    /// › Export Clipboard is off.
     fn export_os_clipboard(&mut self) {
+        if !self.session.prefs().general.export_clipboard {
+            // Whatever the OS clipboard holds now is older than this copy: remember it, so the
+            // next paste takes what was copied here and not that.
+            self.os_clip_sig = self.services.clipboard_get_image.as_mut().and_then(|get| get()).map(|(w, h, px)| clip_signature(w, h, &px));
+            return;
+        }
         let (Some(set), Some(clip)) = (self.services.clipboard_set_image.as_mut(), self.session.clipboard.as_ref()) else { return };
         let b = clip.bounds;
         if b.is_empty() {
@@ -1467,6 +1509,17 @@ impl PhotocraftApp {
     /// the OS clipboard is read here, as for a paste.
     pub(crate) fn new_document_fields(&mut self) -> serde_json::Map<String, serde_json::Value> {
         let mut f = crate::state::UiState::new_document_fields();
+        // Preferences › Units & Rulers: preset resolutions and the Columns unit.
+        let u = &self.session.prefs().units_and_rulers;
+        for (k, v) in [
+            ("__printRes", u.print_resolution),
+            ("__screenRes", u.screen_resolution),
+            ("resolution", u.screen_resolution),
+            ("__columnWidth", u.column_width),
+            ("__gutter", u.gutter),
+        ] {
+            f.insert(k.into(), serde_json::json!(v));
+        }
         self.import_os_clipboard();
         if let Some(c) = self.session.clipboard.as_ref().filter(|c| !c.bounds.is_empty()) {
             crate::new_doc_ui::set_clipboard(&mut f, c.bounds.width(), c.bounds.height());
@@ -1553,6 +1606,41 @@ mod clipboard_tests {
     }
 
     type OsClip = Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>;
+
+    /// Preferences › General › Export Clipboard: off keeps a copy inside the app, and a paste
+    /// still takes it rather than an older picture on the OS clipboard.
+    #[test]
+    fn export_clipboard_off_keeps_copies_inside_the_app() {
+        for on in [true, false] {
+            let older = (3, 2, [255u8, 0, 0, 255].repeat(6));
+            let os: OsClip = Arc::new(Mutex::new(Some(older.clone())));
+            let (a, b) = (os.clone(), os.clone());
+            let services = Services {
+                clipboard_set_image: Some(Box::new(move |w: u32, h: u32, px: &[u8]| {
+                    *a.lock().unwrap() = Some((w, h, px.to_vec()));
+                    Ok(())
+                })),
+                clipboard_get_image: Some(Box::new(move || b.lock().unwrap().clone())),
+                ..Default::default()
+            };
+            let mut app = PhotocraftApp::new(Session::new(), services);
+            app.session.execute("prefs.set", serde_json::json!({"values": {"general.exportClipboard": on}})).unwrap();
+            app.session.execute("file.new", serde_json::json!({"width": 64, "height": 64})).unwrap();
+            app.sync_views();
+            app.run("select.rect", serde_json::json!({"x": 0, "y": 0, "width": 8, "height": 4})).unwrap();
+            app.run("edit.copy", serde_json::json!({})).unwrap();
+            let now = os.lock().unwrap().clone().unwrap();
+            assert_eq!((now.0, now.1), if on { (8, 4) } else { (older.0, older.1) }, "on={on}");
+            app.run("edit.paste", serde_json::json!({})).unwrap();
+            let st = app.session.active().unwrap();
+            assert_eq!(st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().content_bounds().width(), 8, "pastes the copy, on={on}");
+            // Something copied elsewhere afterwards still pastes.
+            *os.lock().unwrap() = Some((5, 2, [0u8, 255, 0, 255].repeat(10)));
+            app.run("edit.paste", serde_json::json!({})).unwrap();
+            let st = app.session.active().unwrap();
+            assert_eq!(st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().content_bounds().width(), 5, "on={on}");
+        }
+    }
 
     /// An app whose OS clipboard is `os`, counting every read in `reads`.
     fn app_with_os_clipboard(os: &OsClip, reads: &Arc<std::sync::atomic::AtomicUsize>) -> PhotocraftApp {

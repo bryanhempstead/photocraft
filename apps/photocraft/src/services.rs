@@ -202,6 +202,8 @@ pub fn native(automation: Option<photocraft_automation::AuthorizedWorkspace>) ->
             }
             opts.tiff_layers = settings.tiff_layers;
             opts.xmp = if settings.xmp_all { photocraft_io::XmpEmbed::All } else { photocraft_io::XmpEmbed::None };
+            opts.psd_blank_composite = settings.psd_blank_composite;
+            opts.psd_thumbnail = settings.psd_thumbnail;
             crate::crash_guard::guard("Export", || photocraft_io::export(doc, path, &opts).map(|r| (r.bytes, r.warnings)).map_err(|e| e.to_string()))
         })),
         pick_open: Some(Box::new(|| {
@@ -225,8 +227,14 @@ pub fn native(automation: Option<photocraft_automation::AuthorizedWorkspace>) ->
         pick_save: Some(Box::new(|suggested: &str| {
             let p = std::path::Path::new(suggested);
             let mut d = rfd::FileDialog::new();
+            // An upper-case suggestion (Preferences › File Handling) gets upper-case filters, so
+            // the panel doesn't add a lower-case extension of its own.
+            let upper = p
+                .extension()
+                .is_some_and(|e| e.to_string_lossy().chars().any(|c| c.is_ascii_uppercase()) && !e.to_string_lossy().chars().any(|c| c.is_ascii_lowercase()));
             for (name, exts) in save_filters(suggested) {
-                d = d.add_filter(name, exts);
+                let exts: Vec<String> = exts.iter().map(|e| if upper { e.to_ascii_uppercase() } else { e.to_string() }).collect();
+                d = d.add_filter(name, &exts);
             }
             if let Some(name) = p.file_name() {
                 d = d.set_file_name(name.to_string_lossy());
@@ -282,6 +290,10 @@ pub fn native(automation: Option<photocraft_automation::AuthorizedWorkspace>) ->
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
             f.write_all(text.as_bytes()).map_err(|e| e.to_string())
         })),
+        #[cfg(target_os = "macos")]
+        beep: Some(Box::new(|| objc2_app_kit::NSBeep())),
+        #[cfg(not(target_os = "macos"))]
+        beep: None,
         // Set by main once the Apple-event handlers are connected (macOS).
         os_events: None,
         // Set by main, which starts loading the store before the window opens.

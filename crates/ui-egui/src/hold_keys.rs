@@ -124,5 +124,66 @@ pub fn for_frame(app: &PhotocraftApp, ctx: &egui::Context, drawing: bool) -> Opt
     t
 }
 
+/// Flick panning: the slowest release that glides, the slowest glide still drawn, the fastest
+/// release honoured (screen points a second) and the time constant of the slowing down.
+const FLICK_MIN: f32 = 150.0;
+const FLICK_REST: f32 = 15.0;
+const FLICK_MAX: f32 = 8000.0;
+const FLICK_TAU: f32 = 0.3;
+
+/// A canvas view's flick: being dragged by the Hand, or gliding after its release.
+#[derive(Clone, Copy, Debug)]
+enum Flick {
+    Dragging,
+    Gliding { velocity: egui::Vec2, zoom: f32, center: [f32; 2] },
+}
+
+/// The Hand is dragging view `key` this frame.
+pub fn panning(ctx: &egui::Context, key: egui::Id) {
+    ctx.data_mut(|d| d.insert_temp(key.with("flick"), Flick::Dragging));
+}
+
+/// Preferences › Tools › Enable Flick Panning: a Hand drag released while moving keeps the canvas
+/// gliding and slowing down. A press, a key, the wheel or any other change of the view stops it;
+/// at rest nothing asks for a repaint.
+pub fn flick(app: &PhotocraftApp, ctx: &egui::Context, key: egui::Id, view: &mut crate::state::View, flip: bool) {
+    let key = key.with("flick");
+    let Some(state) = ctx.data(|d| d.get_temp::<Flick>(key)) else { return };
+    let (stop, down, velocity, dt) = ctx.input(|i| {
+        let stop = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::Key { pressed: true, repeat: false, .. }
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Zoom(_)
+            )
+        });
+        (stop, i.pointer.primary_down() || i.pointer.middle_down(), i.pointer.velocity(), i.stable_dt.clamp(0.0, 0.05))
+    });
+    let velocity = match state {
+        // Still held: the drag itself moves the view.
+        Flick::Dragging if down => return,
+        Flick::Dragging if app.session.prefs().tools.enable_flick_panning && velocity.length() >= FLICK_MIN => {
+            velocity * (FLICK_MAX / velocity.length()).min(1.0)
+        }
+        Flick::Gliding { velocity, zoom, center } if !stop && zoom == view.zoom && center == view.center => velocity,
+        _ => {
+            ctx.data_mut(|d| d.remove::<Flick>(key));
+            return;
+        }
+    };
+    let step = velocity * dt / view.zoom.max(1e-6);
+    view.center[0] -= step.x * if flip { -1.0 } else { 1.0 };
+    view.center[1] -= step.y;
+    let velocity = velocity * (-dt / FLICK_TAU).exp();
+    if velocity.length() < FLICK_REST || !velocity.length().is_finite() {
+        ctx.data_mut(|d| d.remove::<Flick>(key));
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, Flick::Gliding { velocity, zoom: view.zoom, center: view.center }));
+    ctx.request_repaint();
+}
+
 #[cfg(test)]
 mod tests;

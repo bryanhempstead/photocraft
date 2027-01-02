@@ -200,7 +200,8 @@ pub fn ensure(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usize) -> Optio
         }
         return None;
     }
-    let in_color = false;
+    // Preferences › Interface › Show Channels in Color (colour channels of RGB and CMYK).
+    let in_color = app.session.prefs().interface.show_channels_in_color && matches!(doc.mode, ColorMode::Rgb | ColorMode::Cmyk);
     let key = view_key(&view, in_color);
     // Never exceed what the GPU accepts (egui panics on oversized textures).
     let max_side = (ctx.input(|i| i.max_texture_side) as u32).clamp(256, MAX_SIDE);
@@ -262,6 +263,26 @@ mod tests {
         let mut s = Session::new();
         s.execute("file.new", json!({"width": 8, "height": 4})).unwrap();
         s
+    }
+
+    #[test]
+    fn show_channels_in_color_preference_tints_a_single_channel() {
+        for in_color in [false, true] {
+            let mut app = PhotocraftApp::new(Session::new(), crate::Services::default());
+            app.run("file.new", json!({"width": 8, "height": 4})).unwrap();
+            app.run("edit.fill", json!({"color": "#ff8000"})).unwrap();
+            app.run("channel.target", json!({"channel": "green"})).unwrap();
+            app.run("prefs.set", json!({"path": "interface.showChannelsInColor", "value": in_color})).unwrap();
+            let ctx = egui::Context::default();
+            let mut tex = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| tex = ensure(&mut app, ui.ctx(), 0));
+            let tex = tex.expect("a single channel is shown");
+            let delta = out.textures_delta.set.iter().find(|(id, _)| **id == tex).and_then(|(_, d)| d.first()).expect("uploaded");
+            let egui::ImageData::Color(img) = &delta.image;
+            let want = if in_color { Color32::from_rgb(0, 128, 0) } else { Color32::from_gray(128) };
+            assert_eq!(img.pixels[0], want, "in colour {in_color}");
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

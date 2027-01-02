@@ -448,25 +448,6 @@ fn title_x(center: f32, menus_right: f32, controls_left: f32, width: f32) -> Opt
     Some((center - width / 2.0).clamp(lo, hi))
 }
 
-#[cfg(test)]
-mod title_tests {
-    use super::title_x;
-
-    #[test]
-    fn title_never_overlaps_menus_or_controls() {
-        // Wide window: centred.
-        assert_eq!(title_x(800.0, 420.0, 1300.0, 60.0), Some(770.0));
-        // Centre would hit the menus: slid right into the gap.
-        assert_eq!(title_x(400.0, 420.0, 1300.0, 60.0), Some(436.0));
-        // Centre would hit the controls: slid left.
-        assert_eq!(title_x(1280.0, 420.0, 1300.0, 60.0), Some(1224.0));
-        // No room for the whole title: the caller elides or drops it.
-        assert_eq!(title_x(400.0, 420.0, 480.0, 60.0), None);
-        assert_eq!(title_x(f32::NAN, 420.0, 1300.0, 60.0), Some(436.0));
-        assert_eq!(title_x(400.0, f32::INFINITY, 1300.0, 60.0), None);
-    }
-}
-
 // ----------------------------------------------------------------------------- options bar
 
 pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -478,6 +459,9 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let r = ui.max_rect();
             ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.separator));
             ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, t.separator));
+            // Preferences › Workspace › Enable Narrow Options Bar: short labels, no hints.
+            let narrow = app.session.prefs().workspace.enable_narrow_options_bar;
+            ui.data_mut(|d| d.insert_temp(narrow_id(), narrow));
             ui.horizontal_centered(|ui| {
                 if t.pro {
                     crate::chrome_ui::home_button(app, ui);
@@ -937,9 +921,44 @@ fn body_text_width(ui: &egui::Ui, s: &str) -> f32 {
     ui.painter().layout_no_wrap(s.to_string(), font, Color32::WHITE).size().x
 }
 
+fn narrow_id() -> egui::Id {
+    egui::Id::new("options-bar-narrow")
+}
+
+/// Is the options bar narrow (set by [`options_bar`] each frame)?
+fn narrow_bar(ui: &egui::Ui) -> bool {
+    ui.data(|d| d.get_temp(narrow_id())).unwrap_or(false)
+}
+
+/// The short form a narrow options bar writes a label in.
+fn short_label(s: &str) -> Option<&'static str> {
+    Some(match s.trim_end_matches(':') {
+        "Contrast" => "cont.",
+        "Feather" => "fthr.",
+        "Flow" => "flow.",
+        "Frequency" => "freq.",
+        "Hardness" => "hard.",
+        "Height" => "hgt.",
+        "Mode" => "mode.",
+        "Opacity" => "op.",
+        "Size" => "size.",
+        "Smoothing" => "sm.",
+        "Style" => "sty.",
+        "Tolerance" => "tol.",
+        "Width" => "wid.",
+        _ => return None,
+    })
+}
+
 /// Options-bar label: Photoshop writes "Size:" with a colon.
 fn opt_label(ui: &mut egui::Ui, s: &str) {
     let t = Tokens::get(ui.ctx());
+    if narrow_bar(ui)
+        && let Some(short) = short_label(s)
+    {
+        ui.label(RichText::new(short).color(t.text_dim)).on_hover_text(tl!(s));
+        return;
+    }
     let text = if t.pro && !s.ends_with(':') { format!("{s}:") } else { s.to_string() };
     ui.label(RichText::new(tl!(&text)).color(t.text_dim));
 }
@@ -953,6 +972,9 @@ fn percent_field(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::op
 }
 
 fn hint(ui: &mut egui::Ui, s: &str) {
+    if narrow_bar(ui) {
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     ui.label(RichText::new(s).color(t.text_faint));
 }
@@ -1392,10 +1414,13 @@ fn color_picker(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut v = hsva0.v * 100.0;
     let hue = widgets::hue_stops();
     let mut changed = widgets::slider_row(ui, tl!("Hue"), &mut h, 0.0..=360.0, "°", Some(&hue)).changed();
-    let sat_stops =
-        [egui::ecolor::Hsva::new(hsva0.h, 0.0, hsva0.v.max(0.2), 1.0), egui::ecolor::Hsva::new(hsva0.h, 1.0, hsva0.v.max(0.2), 1.0)].map(Color32::from);
+    // Preferences › Interface › Dynamic Color Sliders: each ramp shows the colour you would get
+    // there; off, the ramps are fixed (gray to red, black to white).
+    let dynamic = app.session.prefs().interface.dynamic_color_sliders;
+    let (hh, hs, hv) = if dynamic { (hsva0.h, hsva0.s, hsva0.v.max(0.2)) } else { (0.0, 0.0, 1.0) };
+    let sat_stops = [egui::ecolor::Hsva::new(hh, 0.0, hv, 1.0), egui::ecolor::Hsva::new(hh, 1.0, hv, 1.0)].map(Color32::from);
     changed |= widgets::slider_row(ui, tl!("Saturation"), &mut s, 0.0..=100.0, "%", Some(&sat_stops)).changed();
-    let val_stops = [Color32::BLACK, Color32::from(egui::ecolor::Hsva::new(hsva0.h, hsva0.s, 1.0, 1.0))];
+    let val_stops = [Color32::BLACK, Color32::from(egui::ecolor::Hsva::new(hh, hs, 1.0, 1.0))];
     changed |= widgets::slider_row(ui, tl!("Brightness"), &mut v, 0.0..=100.0, "%", Some(&val_stops)).changed();
     let hsva = egui::ecolor::Hsva::new(h / 360.0, s / 100.0, v / 100.0, 1.0);
     // Only an edit counts: the h/s/v round trip isn't exact, so comparing values would rewrite
@@ -1694,6 +1719,10 @@ fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
     });
     for (id, p) in actions {
+        if id == crate::mask_thumbs_ui::DOUBLE_CLICK {
+            crate::mask_thumbs_ui::double_click(app, ui.ctx(), p.as_u64().unwrap_or(0));
+            continue;
+        }
         if id == "ui.maskTarget" {
             app.ui.mask_target = p.as_bool().unwrap_or(false);
             app.ui.vector_mask_target = false;
@@ -2021,6 +2050,8 @@ fn layer_row(
                 // One rename at a time: starting this one commits any other (#314).
                 actions.push(done);
             }
+        } else if pos.and_then(|p| masks.hit(p)) == Some(crate::mask_thumbs_ui::MaskKind::Pixel) {
+            actions.push((crate::mask_thumbs_ui::DOUBLE_CLICK.into(), json!(l.id.0)));
         } else if pos.and_then(|p| masks.hit(p)).is_none() {
             let id = match &l.content {
                 LayerContent::Adjustment(_) | LayerContent::Fill(_) if on(thumb) => "layer.layerContentOptions",
@@ -3088,5 +3119,103 @@ mod properties_card_tests {
         h.run_steps(3);
         let doc = &h.state().session.active().unwrap().doc;
         assert_eq!(ids.iter().map(|&id| doc.layer(id).unwrap().opacity).collect::<Vec<_>>(), [0.25, 0.25]);
+    }
+}
+
+#[cfg(test)]
+mod pref_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    fn document() -> PhotocraftApp {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 64, "height": 64})).unwrap();
+        app.sync_views();
+        app
+    }
+
+    /// Preferences › Interface › Dynamic Color Sliders.
+    #[test]
+    fn dynamic_color_sliders_preference_fixes_the_ramps() {
+        let (blue, red) = (Color32::from_rgb(0, 0, 255), Color32::from_rgb(255, 0, 0));
+        for dynamic in [true, false] {
+            let mut app = document();
+            app.run("prefs.set", json!({"path": "interface.dynamicColorSliders", "value": dynamic})).unwrap();
+            app.session.tools.foreground = [0.0, 0.0, 1.0, 1.0];
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+            let mut out = ctx.run_ui(Default::default(), |ui| color_picker(&mut app, ui));
+            out.textures_delta.clear();
+            let ramps: Vec<Color32> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) => Some(m.vertices.iter().map(|v| v.color)),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(ramps.contains(&blue), dynamic, "the saturation ramp ends on the colour itself: {ramps:?}");
+            assert_eq!(ramps.contains(&red), !dynamic, "the fixed ramp ends on red: {ramps:?}");
+        }
+    }
+
+    fn harness(app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
+        let mut h = Harness::builder().with_size(vec2(1600.0, 900.0)).build_eframe(|cc| {
+            PhotocraftApp::setup_context(&cc.egui_ctx, app.ui.theme);
+            app
+        });
+        h.run_steps(6);
+        h
+    }
+
+    /// Preferences › Workspace › Enable Narrow Options Bar.
+    #[test]
+    fn narrow_options_bar_preference_shortens_labels() {
+        let mut lefts = Vec::new();
+        for narrow in [false, true] {
+            let mut app = document();
+            app.run("prefs.set", json!({"path": "workspace.enableNarrowOptionsBar", "value": narrow})).unwrap();
+            app.ui.tool = Tool::MagicWand;
+            let h = harness(app);
+            assert_eq!(h.query_by_label("tol.").is_some(), narrow);
+            lefts.push(h.get_by_label("Select Subject").rect().left());
+        }
+        assert!(lefts[1] < lefts[0] - 10.0, "the bar takes less width: {lefts:?}");
+    }
+
+    /// Preferences › Workspace › Large Tabs.
+    #[test]
+    fn large_tabs_preference_makes_document_tabs_taller() {
+        for theme in [crate::theme::ThemeKind::ProMedium, crate::theme::ThemeKind::Studio] {
+            let heights = [false, true].map(|large| {
+                let mut app = document();
+                app.run("prefs.set", json!({"path": "workspace.largeTabs", "value": large})).unwrap();
+                app.ui.theme = theme;
+                let h = harness(app);
+                h.state().tab_strip.as_ref().and_then(|s| s.tabs.first()).expect("a document tab").height()
+            });
+            assert_eq!(heights, [26.0, 34.0], "{theme:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::title_x;
+
+    #[test]
+    fn title_never_overlaps_menus_or_controls() {
+        // Wide window: centred.
+        assert_eq!(title_x(800.0, 420.0, 1300.0, 60.0), Some(770.0));
+        // Centre would hit the menus: slid right into the gap.
+        assert_eq!(title_x(400.0, 420.0, 1300.0, 60.0), Some(436.0));
+        // Centre would hit the controls: slid left.
+        assert_eq!(title_x(1280.0, 420.0, 1300.0, 60.0), Some(1224.0));
+        // No room for the whole title: the caller elides or drops it.
+        assert_eq!(title_x(400.0, 420.0, 480.0, 60.0), None);
+        assert_eq!(title_x(f32::NAN, 420.0, 1300.0, 60.0), Some(436.0));
+        assert_eq!(title_x(400.0, f32::INFINITY, 1300.0, 60.0), None);
     }
 }

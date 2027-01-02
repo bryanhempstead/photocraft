@@ -280,3 +280,30 @@ fn clicking_the_active_object_opens_its_closed_artboard_in_the_layers_panel() {
     let r = row_of(&h, sq).expect("its row is listed");
     assert!(column(&h).contains_rect(r));
 }
+
+/// Preferences › Workspace › Auto-Collapse Iconic Panels.
+#[test]
+fn a_panel_opened_from_the_rail_closes_on_a_press_elsewhere_only_when_asked() {
+    for auto in [true, false] {
+        let mut h = harness(1);
+        h.state_mut().run("prefs.set", json!({"path": "workspace.autoCollapseIconPanels", "value": auto})).unwrap();
+        show_joined(h.state_mut(), Group::History, 0, true);
+        h.run_steps(5);
+        let open = Some((Group::History, 0));
+        assert_eq!(h.state().ui.dock.flyout, open);
+        // A press inside it keeps it open.
+        let inside = h.ctx.memory(|m| m.area_rect(egui::Id::new("dock-flyout"))).expect("flyout drawn").center();
+        pointer(&mut h, inside, None);
+        pointer(&mut h, inside, Some((PointerButton::Primary, true)));
+        pointer(&mut h, inside, Some((PointerButton::Primary, false)));
+        h.run_steps(2);
+        assert_eq!(h.state().ui.dock.flyout, open, "auto {auto}");
+        let canvas = h.state().last_canvas_rect;
+        let away = canvas.left_center() + vec2(40.0, 0.0);
+        pointer(&mut h, away, None);
+        pointer(&mut h, away, Some((PointerButton::Primary, true)));
+        pointer(&mut h, away, Some((PointerButton::Primary, false)));
+        h.run_steps(2);
+        assert_eq!(h.state().ui.dock.flyout, if auto { None } else { open }, "auto {auto}");
+    }
+}

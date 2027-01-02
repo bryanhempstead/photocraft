@@ -452,3 +452,257 @@ fn command_t_while_typing_toggles_the_character_panel() {
     assert!(h.state().ui.text_edit.is_some(), "still editing");
     assert_ne!(crate::view_cmds::checked(h.state(), "window.panel.character"), before, "the Character panel toggled");
 }
+
+// ------------------------------------------------------------------ Preferences › Type
+
+#[path = "../../text/src/test_font.rs"]
+mod test_font;
+
+fn set_pref(app: &mut PhotocraftApp, path: &str, value: serde_json::Value) {
+    app.run("prefs.set", json!({"path": path, "value": value})).unwrap();
+}
+
+fn typed(h: &mut Harness<'static, PhotocraftApp>, s: &str) {
+    for c in s.chars() {
+        h.event(egui::Event::Text(c.to_string()));
+        h.run_steps(1);
+    }
+}
+
+fn edited(h: &Harness<'static, PhotocraftApp>) -> LayerId {
+    LayerId(h.state().ui.text_edit.as_ref().expect("editing type").layer)
+}
+
+fn type_layers(app: &PhotocraftApp) -> usize {
+    app.session.active().unwrap().doc.walk().into_iter().filter(|(_, _, l)| matches!(l.content, LayerContent::Text(_))).count()
+}
+
+fn history(app: &PhotocraftApp) -> Vec<String> {
+    app.session.active().unwrap().history.entries()
+}
+
+#[test]
+fn smart_quotes_curl_typed_quotes_and_leave_pasted_ones() {
+    for (on, want) in [(true, "“It’s” ‘a’ (“b”) \"c\""), (false, "\"It's\" 'a' (\"b\") \"c\"")] {
+        let mut app = new_app();
+        set_pref(&mut app, "type.smartQuotes", json!(on));
+        let mut h = harness(1.0, app);
+        click(&mut h, egui::pos2(500.0, 400.0));
+        let id = edited(&h);
+        typed(&mut h, "\"It's\" 'a' (\"b\") ");
+        h.event(egui::Event::Paste("\"c\"".into()));
+        h.run_steps(2);
+        assert_eq!(text(h.state(), id).text, want, "smartQuotes {on}");
+        // Text set by a command stays as given.
+        h.state_mut().run("type.edit", json!({"layer": id.0, "text": "'x'"})).unwrap();
+        assert_eq!(text(h.state(), id).text, "'x'");
+    }
+}
+
+#[test]
+fn escape_commits_or_cancels_as_the_preference_says() {
+    for esc_commits in [true, false] {
+        // A layer made by this session.
+        let mut app = new_app();
+        set_pref(&mut app, "type.useEscToCommit", json!(esc_commits));
+        let mut h = harness(1.0, app);
+        click(&mut h, egui::pos2(500.0, 400.0));
+        typed(&mut h, "abc");
+        key(&mut h, egui::Key::Escape);
+        assert!(h.state().ui.text_edit.is_none(), "Esc ends the session either way");
+        assert_eq!(type_layers(h.state()), usize::from(esc_commits), "useEscToCommit {esc_commits}");
+        assert_eq!(history(h.state()).len(), if esc_commits { 2 } else { 1 }, "{:?}", history(h.state()));
+    }
+}
+
+#[test]
+fn cancelling_with_escape_puts_existing_text_back_whatever_steps_the_session_made() {
+    for unrelated in [false, true] {
+        let mut app = new_app();
+        set_pref(&mut app, "type.useEscToCommit", json!(false));
+        let id = LayerId(app.run("type.create", json!({"text": "HOHOHO", "size": 120, "x": 300, "y": 420})).unwrap()["layer"].as_u64().unwrap());
+        let before = text(&app, id);
+        let steps = history(&app);
+        let mut h = harness(1.0, app);
+        let p = glyph(&mut h, id, 2, 0.2);
+        click(&mut h, p);
+        typed(&mut h, "x");
+        // Kerning is a history step of its own, so typing after it starts another.
+        h.state_mut().run("type.edit", json!({"layer": id.0, "kernPair": {"at": 2, "by": 100}})).unwrap();
+        typed(&mut h, "y");
+        let layers = h.state().session.active().unwrap().doc.layers.len();
+        if unrelated {
+            h.state_mut().run("layer.new.layer", json!({})).unwrap();
+            typed(&mut h, "z");
+        }
+        assert!(history(h.state()).len() >= steps.len() + 3);
+        key(&mut h, egui::Key::Escape);
+        let now = text(h.state(), id);
+        assert_eq!((now.text, now.runs), (before.text.clone(), before.runs.clone()), "unrelated step {unrelated}");
+        if unrelated {
+            assert_eq!(h.state().session.active().unwrap().doc.layers.len(), layers + 1, "other work stays");
+        } else {
+            assert_eq!(history(h.state()), steps);
+        }
+    }
+}
+
+#[test]
+fn new_type_layers_start_with_placeholder_text_only_when_asked() {
+    for fill in [true, false] {
+        let mut app = new_app();
+        set_pref(&mut app, "type.fillNewTypeLayersWithPlaceholder", json!(fill));
+        app.ui.tool_options.type_size = 14.0;
+        let mut h = harness(1.0, app);
+        click(&mut h, egui::pos2(500.0, 400.0));
+        let id = edited(&h);
+        assert_eq!(text(h.state(), id).text, if fill { super::PLACEHOLDER } else { "" });
+        assert_eq!(selection(&h), (0, text(h.state(), id).text.chars().count()));
+        // Committed untouched, the placeholder stays; an empty layer goes.
+        super::commit(h.state_mut());
+        assert_eq!(type_layers(h.state()), usize::from(fill));
+
+        // A paragraph box is filled with as much as it shows.
+        super::pointer_up(h.state_mut(), [100.0, 100.0], [500.0, 300.0]);
+        let id = edited(&h);
+        let t = text(h.state(), id);
+        if fill {
+            assert!(t.text.starts_with("Lorem ipsum dolor") && t.text.len() > 300, "{}", t.text);
+            let (l, ..) = layout(h.state_mut(), id).unwrap();
+            assert_eq!(l.lines.last().unwrap().range.end, t.text.len(), "nothing hidden below the box");
+            assert!(l.bounds().unwrap()[3] <= 200.5 && l.bounds().unwrap()[3] > 170.0, "{:?}", l.bounds());
+        } else {
+            assert_eq!(t.text, "");
+        }
+        // The first key replaces it, in the session's one step.
+        typed(&mut h, "A");
+        assert_eq!(text(h.state(), id).text, "A");
+        assert_eq!(history(h.state()).iter().filter(|s| *s == "New Type Layer").count(), 2);
+        assert!(!history(h.state()).contains(&"Edit Type".to_string()), "{:?}", history(h.state()));
+    }
+}
+
+/// A font menu body for the two bundled families.
+fn font_menu(app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
+    let all: Vec<String> = vec!["Inter".into(), "JetBrains Mono".into()];
+    let mut h = Harness::builder().with_size(vec2(500.0, 500.0)).build_ui_state(
+        move |ui, app: &mut PhotocraftApp| {
+            if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                super::font_list(app, ui, "test", "Inter", &all);
+            }
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn font_menus_show_samples_at_the_preview_size() {
+    let height = |size: &str| {
+        let mut app = new_app();
+        set_pref(&mut app, "type.fontPreview", json!(size));
+        let h = font_menu(app);
+        let row = h.get_by_label("JetBrains Mono").rect();
+        let points = super::sample_size(h.state().session.prefs().type_.font_preview);
+        let made =
+            points.is_some_and(|p| h.ctx.data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new(("font-sample", "JetBrains Mono", p as u32)))).is_some());
+        assert_eq!(made, size != "off", "{size}");
+        row.height()
+    };
+    let (off, small, medium, huge) = (height("off"), height("small"), height("medium"), height("huge"));
+    assert!(off <= small && small < medium && medium < huge, "{off} {small} {medium} {huge}");
+}
+
+/// Type › Font Preview Size is the same setting as the preference.
+#[test]
+fn the_type_menu_sets_the_font_preview_size_preference() {
+    let mut app = new_app();
+    let ctx = egui::Context::default();
+    assert_eq!(crate::view_cmds::checked(&app, "type.fontPreviewSize.medium"), Some(true));
+    crate::menus::invoke(&mut app, &ctx, "type.fontPreviewSize.huge", json!({})).unwrap();
+    assert_eq!(app.session.prefs().type_.font_preview, photocraft_engine::prefs::FontPreview::Huge);
+    assert_eq!(crate::view_cmds::checked(&app, "type.fontPreviewSize.huge"), Some(true));
+}
+
+#[test]
+fn recently_picked_fonts_top_the_menus_and_are_remembered() {
+    let all: Vec<String> = vec!["Inter".into(), "JetBrains Mono".into()];
+    let mut app = new_app();
+    super::remember_font(&mut app, "Inter");
+    super::remember_font(&mut app, "Not Installed");
+    super::remember_font(&mut app, "JetBrains Mono");
+    assert_eq!(super::recent_fonts(&app, &all), [&all[1], &all[0]]);
+    // Across a restart.
+    let saved = app.session.prefs_to_json();
+    let mut again = new_app();
+    again.session.load_prefs_json(&saved).unwrap();
+    assert_eq!(super::recent_fonts(&again, &all), [&all[1], &all[0]]);
+    set_pref(&mut again, "type.recentFonts", json!(1));
+    assert_eq!(super::recent_fonts(&again, &all), [&all[1]]);
+    // In the menu: listed once more above the full list; none with 0.
+    let h = font_menu(again);
+    assert_eq!(h.get_all_by_label("JetBrains Mono").count(), 2);
+    assert_eq!(h.get_all_by_label("Inter").count(), 1);
+    set_pref(&mut app, "type.recentFonts", json!(0));
+    let mut h = font_menu(app);
+    assert_eq!(h.get_all_by_label("JetBrains Mono").count(), 1);
+    // Picking one makes it the newest.
+    set_pref(h.state_mut(), "type.recentFonts", json!(10));
+    h.run_steps(2);
+    h.get_all_by_label("Inter").last().unwrap().click();
+    h.run_steps(2);
+    assert_eq!(super::recent_fonts(h.state(), &all)[0], "Inter");
+}
+
+#[test]
+fn font_names_show_in_the_system_language_when_english_names_are_off() {
+    photocraft_text::shared().lock().unwrap().fonts.register_font_data(test_font::renamed(photocraft_text::fonts::INTER_REGULAR, "Two Tongues", "二枚舌"));
+    let mut app = new_app();
+    for (english, want) in [(true, "Two Tongues"), (false, "二枚舌")] {
+        set_pref(&mut app, "type.showFontNamesInEnglish", json!(english));
+        assert_eq!(super::shown_family(&app, "Two Tongues", Some("ja-JP")), want);
+        assert_eq!(super::shown_family(&app, "Two Tongues", Some("en-US")), "Two Tongues");
+        assert_eq!(super::shown_family(&app, "Two Tongues", None), "Two Tongues");
+    }
+}
+
+/// The numbers the Character and Paragraph sections show.
+fn fields(h: &Harness<'static, PhotocraftApp>) -> Vec<f64> {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by_role(egui::accesskit::Role::SpinButton).filter_map(|n| n.accesskit_node().numeric_value()).collect()
+}
+
+#[test]
+fn type_measures_are_shown_and_typed_in_the_type_units() {
+    for (unit, size, indent) in [("points", 12.0, 6.0), ("pixels", 24.0, 12.0), ("mm", 12.0 / 72.0 * 25.4, 6.0 / 72.0 * 25.4)] {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 800, "height": 400, "resolution": 144})).unwrap();
+        app.run("type.create", json!({"text": "Hi", "size": 12, "startIndent": 6, "x": 100, "y": 100})).unwrap();
+        set_pref(&mut app, "unitsAndRulers.typeUnits", json!(unit));
+        let mut h = Harness::builder().with_size(vec2(320.0, 900.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    super::type_properties(app, ui);
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(4);
+        let shown = fields(&h);
+        assert!((shown[0] - size).abs() < 1e-3, "{unit}: size {shown:?}");
+        assert!(shown.iter().any(|v| (v - indent).abs() < 1e-3), "{unit}: indent {shown:?}");
+        // A typed number is in that unit; the layer stores points.
+        let at = h.query_all_by_role(egui::accesskit::Role::SpinButton).next().unwrap().rect().center();
+        click(&mut h, at);
+        h.event(egui::Event::Text("48".into()));
+        h.run_steps(1);
+        key(&mut h, egui::Key::Enter);
+        let id = h.state().session.active().unwrap().active_layer.unwrap();
+        let want = 48.0 * 12.0 / size;
+        let got = f64::from(text(h.state(), id).size_pt);
+        assert!((got - want).abs() < 1e-2, "{unit}: {got} pt, wanted {want}");
+    }
+}

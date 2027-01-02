@@ -409,6 +409,28 @@ pub fn refresh(doc: &Document, t: &mut TextLayer) {
     t.psd_raw = Some(Arc::new(photocraft_text::psd::build_tysh(t, dpi, layout.bounds())));
 }
 
+/// Preferences › Type settings the type engine itself honours (called by `apply_prefs`).
+pub(crate) fn sync_prefs(s: &Session) {
+    photocraft_text::set_missing_glyph_protection(s.prefs().type_.missing_glyph_protection);
+}
+
+/// Put type layer `id` back as it is in `from` (cancelling a type edit that other steps came
+/// between), as its own undo step. Nothing to do when it hasn't changed or isn't in `from`.
+pub fn restore_text_layer(s: &mut Session, from: &Document, id: LayerId) -> Result<()> {
+    let Some(was) = from.layer(id) else { return Ok(()) };
+    let LayerContent::Text(old) = &was.content else { return Ok(()) };
+    let same = s.active().and_then(|d| d.doc.layer(id)).is_none_or(|l| matches!(&l.content, LayerContent::Text(t) if t == old));
+    if same {
+        return Ok(());
+    }
+    s.edit("Cancel Type", |doc, _| {
+        let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+        l.content = LayerContent::Text(old.clone());
+        l.name = was.name.clone();
+        Ok(())
+    })
+}
+
 /// Runs `f` on a type layer as one undo step. `f` may set an explicit layer name (`type.edit`'s
 /// `name`), which is applied in the same step; otherwise an auto-named layer follows its text.
 fn with_text_layer<R>(s: &mut Session, p: &Value, label: &str, f: impl FnOnce(&mut TextLayer, &Document, &mut Option<String>) -> Result<R>) -> Result<R> {

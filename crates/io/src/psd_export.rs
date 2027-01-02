@@ -30,11 +30,17 @@ pub struct PsdExportOptions {
     pub merged_matte: bool,
     /// Compression of the merged image (32-bit float documents are always written raw).
     pub merged_compression: Compression,
+    /// "Maximize Compatibility" off: a layered file carries a white merged image and says so
+    /// (version info `hasRealMergedData` = 0), as Photoshop writes it. A file without layers
+    /// always keeps its picture.
+    pub blank_composite: bool,
+    /// "Image Previews": write the preview thumbnail (resource 1036).
+    pub thumbnail: bool,
 }
 
 impl Default for PsdExportOptions {
     fn default() -> Self {
-        PsdExportOptions { force_psb: false, merged_matte: true, merged_compression: Compression::Rle }
+        PsdExportOptions { force_psb: false, merged_matte: true, merged_compression: Compression::Rle, blank_composite: false, thumbnail: false }
     }
 }
 
@@ -909,6 +915,54 @@ fn cmyk_of(fmt: &PixelFormat) -> bool {
     fmt.mode == ColorMode::Cmyk
 }
 
+/// White colour planes (no alpha): the merged image of a file saved without "Maximize
+/// Compatibility".
+fn white_planes(fmt: &PixelFormat, pixels: usize) -> Vec<u8> {
+    let white = photocraft_raster::from_rgba(fmt, [1.0, 1.0, 1.0, 1.0]);
+    let lab16 = fmt.mode == ColorMode::Lab && fmt.sample == SampleType::U16;
+    let mut planes = Vec::new();
+    for (c, &v) in white.iter().take(fmt.mode.color_channels()).enumerate() {
+        let x = if cmyk_of(fmt) { 1.0 - v } else { v };
+        let x = if lab16 && (c == 1 || c == 2) { x * (crate::pixels::LAB16_CHROMA_MAX / 65535.0) } else { x };
+        let mut one = Vec::new();
+        encode_be(x, fmt.sample, &mut one);
+        planes.extend(one.repeat(pixels));
+    }
+    planes
+}
+
+/// Resource 1036: the preview Photoshop embeds, a JPEG at most 160 px on the long side (in
+/// sRGB, over white) behind a 28-byte header.
+fn thumbnail_resource(doc: &Document) -> Option<Vec<u8>> {
+    use photocraft_codecs::{ChannelLayout, Format, Image};
+    let t = photocraft_compose::thumbnail(doc, 160);
+    let mut rgb = Vec::with_capacity(t.pixels.len() / 4 * 3);
+    for &[r, g, b, a] in t.pixels.as_chunks::<4>().0 {
+        let a = u32::from(a);
+        rgb.extend([r, g, b].map(|c| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8));
+    }
+    let mut img = Image::from_u8(t.width, t.height, ChannelLayout::Rgb, rgb).ok()?;
+    // RGB composites are in the document's own space; the others already render in sRGB.
+    if doc.mode == ColorMode::Rgb {
+        img.icc = doc.icc_profile.as_ref().map(|p| p.to_vec());
+    }
+    let srgb = photocraft_cms::Builtin::Srgb.profile();
+    if let Ok(Some(converted)) = crate::flat::convert_rgb(&img, srgb, photocraft_cms::Intent::Perceptual, true, img.sample_type()) {
+        img = converted;
+    }
+    img.icc = None;
+    let jpeg = photocraft_codecs::encode(&img, Format::Jpeg, &Default::default()).ok()?;
+    let row = (t.width * 24).div_ceil(32) * 4;
+    let mut out = Vec::with_capacity(28 + jpeg.len());
+    for v in [1, t.width, t.height, row, row * t.height, u32::try_from(jpeg.len()).ok()?] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.extend_from_slice(&24u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&jpeg);
+    Some(out)
+}
+
 /// The merged image's planes (colour channels, then alpha), big-endian, matted against white
 /// when `matte`; with whether any pixel needs the alpha channel and whether any is below 1.
 fn merged_planes(doc: &Document, fmt: &PixelFormat, cmyk: bool, matte: bool) -> (Vec<u8>, bool, bool) {
@@ -1153,7 +1207,10 @@ fn document_to_psd_nested(doc: &Document, opts: &PsdExportOptions, depth: u32) -
     // Merged composite, rendered and encoded in bands (no full-size float composite). Matting
     // against white only changes pixels with alpha < 1; if some are slightly translucent but all
     // round to opaque (so no alpha channel is written), encode once more without the matte.
-    let (mut planes, has_alpha, translucent) = merged_planes(doc, &fmt, cmyk_of(&fmt), opts.merged_matte);
+    // A document that is only a Background keeps its picture: that is all a flat file holds.
+    let blank = opts.blank_composite && !ex.records.is_empty() && crate::tiff_layers::would_write_layers(doc);
+    let (mut planes, has_alpha, translucent) =
+        if blank { (white_planes(&fmt, doc.size.area() as usize), false, false) } else { merged_planes(doc, &fmt, cmyk_of(&fmt), opts.merged_matte) };
     if !has_alpha && translucent && opts.merged_matte {
         planes = merged_planes(doc, &fmt, cmyk_of(&fmt), false).0;
     }
@@ -1311,7 +1368,12 @@ fn document_to_psd_nested(doc: &Document, opts: &PsdExportOptions, depth: u32) -
     if let Some(Some(data)) = slices_resource {
         resources.push(ImageResource::new(crate::slices_map::SLICES, data));
     }
-    resources.push(version_info_resource(true));
+    resources.push(version_info_resource(!blank));
+    if opts.thumbnail
+        && let Some(data) = thumbnail_resource(doc)
+    {
+        resources.push(ImageResource::new(ids::THUMBNAIL, data));
+    }
 
     let has_layers = !ex.records.is_empty();
     let placement = match (has_layers, sample) {

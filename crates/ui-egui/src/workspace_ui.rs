@@ -289,6 +289,8 @@ pub fn dialog_command(kind: &str, f: &Map<String, Value>) -> Option<(&'static st
 
 /// Draws the Modifier Keys panel and the open dialog.
 pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    crate::widgets::set_scrubby_acceleration(ctx, app.session.prefs().enhanced_controls.scrubby_slider_acceleration);
+    auto_show_panels(app, ctx);
     if app.ui.shell.modifier_keys {
         let mut close = false;
         let mut s = app.ui.shell.clone();
@@ -315,6 +317,54 @@ pub fn windows(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if app.ui.shell.dialog.is_some() {
         dialog(app, ctx);
     }
+}
+
+/// How close to a screen edge the pointer has to get to show that side's hidden panels.
+const EDGE: f32 = 4.0;
+
+/// Preferences › Workspace › Auto-Show Hidden Panels: with the panels hidden (Full Screen Mode),
+/// touching the left or right edge shows that side's until the pointer leaves them.
+fn auto_show_panels(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let key = egui::Id::new("pc-auto-show-panels");
+    if !app.ui.view.hides_chrome() || !app.session.prefs().workspace.auto_show_hidden_panels {
+        ctx.data_mut(|d| d.remove::<(bool, egui::Rect)>(key));
+        return;
+    }
+    let screen = ctx.content_rect();
+    let (pointer, down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+    let shown = ctx.data(|d| d.get_temp::<(bool, egui::Rect)>(key));
+    let left = match shown {
+        // Stays while the pointer is over it, or a drag or a menu from it is going on.
+        Some((left, rect)) if down || egui::Popup::is_any_open(ctx) || pointer.is_some_and(|p| rect.expand(EDGE).contains(p)) => Some(left),
+        _ => pointer.and_then(|p| if p.x <= screen.left() + EDGE { Some(true) } else { (p.x >= screen.right() - EDGE).then_some(false) }),
+    };
+    let Some(left) = left else {
+        ctx.data_mut(|d| d.remove::<(bool, egui::Rect)>(key));
+        return;
+    };
+    // Where the panels were last frame (a guess on the first): the area covers just them, so the
+    // canvas beside them stays usable.
+    let last = shown.filter(|(l, _)| *l == left).map(|(_, r)| r);
+    let guess = if left { screen.min } else { egui::pos2(screen.right() - 340.0, screen.top()) };
+    let mut used = egui::Rect::NOTHING;
+    egui::Area::new(key.with(left)).order(egui::Order::Middle).fixed_pos(last.map_or(guess, |r| r.min)).constrain(false).show(ctx, |ui| {
+        ui.set_clip_rect(screen);
+        let mut side = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+        side.set_clip_rect(screen);
+        if left {
+            crate::panels::toolbar(app, &mut side);
+        } else {
+            crate::panels::right_dock(app, &mut side);
+        }
+        let rest = side.available_rect_before_wrap();
+        used = if left {
+            egui::Rect::from_min_max(screen.min, egui::pos2(rest.left(), screen.bottom()))
+        } else {
+            egui::Rect::from_min_max(egui::pos2(rest.right(), screen.top()), screen.max)
+        };
+        ui.expand_to_include_rect(used);
+    });
+    ctx.data_mut(|d| d.insert_temp(key, (left, used)));
 }
 
 fn dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -569,5 +619,64 @@ mod tests {
         crate::menus::invoke(&mut app, &ctx, id, p).unwrap();
         let d = app.session.active().unwrap().doc.id;
         assert_eq!(app.session.color.hdr[&d].exposure, 1.5);
+    }
+}
+
+#[cfg(test)]
+mod auto_show_tests {
+    use egui::{Event, Pos2, Rect, pos2, vec2};
+    use egui_kittest::Harness;
+    use serde_json::json;
+
+    use crate::PhotocraftApp;
+
+    fn harness(auto: bool) -> Harness<'static, PhotocraftApp> {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.run("prefs.set", json!({"path": "workspace.autoShowHiddenPanels", "value": auto})).unwrap();
+        app.sync_views();
+        app.ui.view.screen_mode = "fullScreen".into();
+        let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|cc| {
+            PhotocraftApp::setup_context(&cc.egui_ctx, app.ui.theme);
+            app
+        });
+        h.run_steps(5);
+        h
+    }
+
+    /// The side (true: left) and area of the panels shown over the full screen.
+    fn shown(h: &Harness<'static, PhotocraftApp>) -> Option<(bool, Rect)> {
+        h.ctx.data(|d| d.get_temp(egui::Id::new("pc-auto-show-panels")))
+    }
+
+    fn hover(h: &mut Harness<'static, PhotocraftApp>, p: Pos2) {
+        h.event(Event::PointerMoved(p));
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn auto_show_hidden_panels_preference_reveals_the_touched_side() {
+        for auto in [true, false] {
+            let mut h = harness(auto);
+            hover(&mut h, pos2(700.0, 450.0));
+            assert!(shown(&h).is_none());
+            hover(&mut h, pos2(1.0, 450.0));
+            let left = shown(&h);
+            assert_eq!(left.is_some(), auto, "left edge, auto {auto}");
+            let Some((is_left, rect)) = left else { continue };
+            assert!(is_left && rect.width() > 30.0 && rect.width() < 120.0, "the toolbar: {rect:?}");
+            // Stays while the pointer is over the panels, goes when it leaves.
+            hover(&mut h, rect.center());
+            assert!(shown(&h).is_some());
+            hover(&mut h, pos2(700.0, 450.0));
+            assert!(shown(&h).is_none());
+            hover(&mut h, pos2(1399.0, 450.0));
+            let (is_left, rect) = shown(&h).expect("right edge");
+            assert!(!is_left && rect.width() > 200.0 && rect.right() >= 1399.0, "the dock: {rect:?}");
+            // Outside full screen the panels are there anyway.
+            h.state_mut().ui.view.screen_mode = "standard".into();
+            h.run_steps(3);
+            assert!(shown(&h).is_none());
+        }
     }
 }

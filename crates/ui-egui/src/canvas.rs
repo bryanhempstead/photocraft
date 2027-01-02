@@ -127,25 +127,14 @@ pub fn marquee_px(a: [f64; 2], b: [f64; 2]) -> [f64; 4] {
     [a[0].min(b[0]).floor(), a[1].min(b[1]).floor(), a[0].max(b[0]).ceil(), a[1].max(b[1]).ceil()]
 }
 
-/// The size readout shown beside the cursor while dragging a marquee: the width and height values.
-pub fn marquee_readout(r: [f64; 4]) -> [String; 2] {
-    [format!("{} px", r[2] - r[0]), format!("{} px", r[3] - r[1])]
-}
-
-/// Draw the marquee size readout below-right of the cursor (kept on screen), like Photoshop's:
-/// two rows, `W:` / `H:` labels on the left and the values right-aligned.
-fn draw_marquee_readout(ctx: &egui::Context, cursor: Pos2, values: [String; 2]) {
-    draw_readout(ctx, "marquee-readout", cursor, ["W:", "H:"], values);
-}
-
-/// A two-row readout beside the pointer (labels left, values right-aligned), above everything.
-pub(crate) fn draw_readout(ctx: &egui::Context, id: &str, cursor: Pos2, labels: [&str; 2], values: [String; 2]) {
+/// A readout beside the pointer (labels left, values right-aligned), above everything.
+pub(crate) fn draw_readout<const N: usize>(ctx: &egui::Context, id: &str, cursor: Pos2, labels: [&str; N], values: [String; N]) {
     let t = crate::theme::Tokens::get(ctx);
     let font = egui::FontId::proportional(11.5);
     let width = |text: &str| ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), t.text).size().x);
     let labels = labels.map(|label| tl!(label));
-    let (lw, vw) = (labels.map(width), [width(&values[0]), width(&values[1])]);
-    let (label_col, value_col) = (lw[0].max(lw[1]), vw[0].max(vw[1]));
+    let (lw, vw) = (labels.map(width), values.each_ref().map(|v| width(v)));
+    let (label_col, value_col) = (lw.iter().fold(0.0f32, |a, b| a.max(*b)), vw.iter().fold(0.0f32, |a, b| a.max(*b)));
     egui::Area::new(egui::Id::new(id)).order(egui::Order::Tooltip).fixed_pos(cursor + vec2(16.0, 18.0)).interactable(false).constrain(true).show(ctx, |ui| {
         egui::Frame::new().fill(t.card).stroke(Stroke::new(1.0, t.card_border)).corner_radius(t.radius_sm).inner_margin(egui::Margin::symmetric(7, 4)).show(
             ui,
@@ -794,8 +783,10 @@ fn ensure_gpu(app: &mut PhotocraftApp, idx: usize, visible: DRect) -> bool {
     };
     let (doc, raw_key) = display_doc(app, idx);
     let (display, _) = canvas_display(app, &doc, None);
-    // The texture is shared by every display: only what it stores counts, not the monitor.
-    let display_key = texture_key(display.as_deref());
+    // The texture is shared by every display: only what it stores counts, not the monitor. A
+    // switch of compositor (Legacy Compositing) composites it again.
+    let legacy = if app.session.prefs().performance.legacy_compositing { 0x4c45_4741_4359_u64 } else { 0 };
+    let display_key = texture_key(display.as_deref()) ^ legacy;
     let seen = app.canvases.get(&(id, GPU_OUTPUT)).map(|c| (c.revision, c.preview_key));
     let mut damage = seen.and_then(|seen| damage_since(app, idx, seen, (revision, raw_key), display_key, last_damage));
     // To an adjustment dialog's preview: only what the view shows now (the rest as it moves there).
@@ -1069,6 +1060,11 @@ fn documents(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     canvas_view(app, ui, idx, rect, view, true);
 }
 
+/// Document tab height: taller with Preferences › Workspace › Large Tabs.
+fn tab_height(app: &PhotocraftApp) -> f32 {
+    if app.session.prefs().workspace.large_tabs { 34.0 } else { 26.0 }
+}
+
 /// The tab strip; returns where its document tabs are.
 fn tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
     let t = crate::theme::Tokens::get(ui.ctx());
@@ -1086,6 +1082,7 @@ fn tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
     let dragging = crate::layer_transfer::pointer_if_armed(app, ui.ctx());
     let mut drag_over = None;
     let mut doc_tabs = Vec::with_capacity(tab_count);
+    let height = tab_height(app);
     let frame = egui::Frame::NONE.fill(t.canvas).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1096,7 +1093,7 @@ fn tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
                 let name_g = ui.painter().layout_no_wrap(name, crate::theme::medium(12.5), t.text);
                 let meta_g = ui.painter().layout_no_wrap(meta, egui::FontId::proportional(10.5), t.text_faint);
                 let w = name_g.size().x + meta_g.size().x + 44.0;
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, height), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, sel, &st.doc.name));
                 doc_tabs.push(r);
                 if sel {
@@ -1134,7 +1131,7 @@ fn tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
                 let name_g = ui.painter().layout_no_wrap(name, crate::theme::medium(12.5), t.text);
                 let meta_g = ui.painter().layout_no_wrap(format!("{:.0}%", frac * 100.0), egui::FontId::proportional(10.5), t.text_faint);
                 let w = name_g.size().x + meta_g.size().x + 44.0;
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, height), Sense::click());
                 if sel {
                     ui.painter().rect_filled(r, t.radius_sm, t.card);
                     ui.painter().rect_stroke(r, t.radius_sm, Stroke::new(1.0, t.card_border), egui::StrokeKind::Inside);
@@ -1228,7 +1225,7 @@ fn pro_tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
     let dragging = crate::layer_transfer::pointer_if_armed(app, ui.ctx());
     let mut drag_over = None;
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
-    let (strip, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
+    let (strip, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), tab_height(app)), Sense::hover());
     ui.painter().rect_filled(strip, 0.0, t.tab_strip);
     let mut x = strip.left();
     let mut doc_tabs = Vec::with_capacity(tab_count);
@@ -1600,8 +1597,19 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         ctx.request_repaint();
     }
     let flip = app.ui.view.flip_horizontal;
+    // Flick panning and animated zoom: `target` is the real view, `view` what this frame shows.
+    let view_key = egui::Id::new(("pc-canvas-camera", ctx.viewport_id(), doc.id.0));
+    crate::hold_keys::flick(app, &ctx, view_key, &mut view, flip);
+    let animated = app.session.prefs().general.animated_zoom;
+    let target = view.clone();
+    let mut view = crate::zoom_tool::glide_begin(&ctx, view_key, &target, animated);
+    let shown = view.clone();
+    let mut click_zoomed = false;
     let xf = ViewXform { rect, zoom: view.zoom, center: view.center, flip };
     let pixel_grid = app.ui.view.shows(app.ui.view.show.pixel_grid);
+    if let Some(gpu) = &app.gpu {
+        gpu.set_legacy(app.session.prefs().performance.legacy_compositing);
+    }
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 
@@ -1784,7 +1792,10 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let under_dialog = !app.ui.dialogs.is_empty();
     let free_hover = under_dialog && crate::dialogs::free_pointer_over(&ctx, rect).is_some();
     // Navigation (wheel_nav.rs): scroll pans; pinch, ⌘-scroll and ⌥-scroll zoom around the pointer.
-    let wheel = crate::wheel_nav::read(&ctx, app.session.prefs().general.zoom_with_scroll_wheel);
+    let controls = &app.session.prefs().enhanced_controls;
+    let gestures = crate::wheel_nav::Gestures { pinch: controls.zoom_with_trackpad_pinch, touch: controls.touch_gestures };
+    let wheel = crate::wheel_nav::read_with(&ctx, app.session.prefs().general.zoom_with_scroll_wheel, gestures);
+    let two_fingers = crate::wheel_nav::touch_pan(&ctx, gestures);
     // The wheel also scrolls over the scrollbars drawn on top of the canvas (last frame's hover).
     let bars_id = egui::Id::new(("pc-canvas-bars-hover", idx));
     let over_bars = ctx.data(|d| d.get_temp::<bool>(bars_id)).unwrap_or(false);
@@ -1801,6 +1812,8 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
             }
             _ => {}
         }
+        view.center[0] -= two_fingers.x / view.zoom * if flip { -1.0 } else { 1.0 };
+        view.center[1] -= two_fingers.y / view.zoom;
     }
 
     // Pen pressure/tilt for this frame's tool events (mouse = 1.0), unless Preferences › Tools ›
@@ -1861,6 +1874,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         }
     }
     if tool == Tool::Hand && response.dragged() {
+        crate::hold_keys::panning(&ctx, view_key);
         let d = response.drag_delta();
         view.center[0] -= d.x / view.zoom * if flip { -1.0 } else { 1.0 };
         view.center[1] -= d.y / view.zoom;
@@ -1906,6 +1920,10 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         // The (temporary) Hand pans above; its gestures never reach the tool underneath.
         if tool == Tool::Hand {
             (buttons.started, buttons.dragged, buttons.stopped) = (false, false, false);
+        }
+        // Zoom tool: press-and-hold zooms continuously (Animated Zoom).
+        if tool == Tool::Zoom && crate::zoom_tool::hold(app, &ctx, &mut view, &xf, response.is_pointer_button_down_on(), zoom_out(mods.alt)) {
+            (buttons.started, buttons.dragged, buttons.stopped, buttons.clicked) = (false, false, false, false);
         }
         // Zoom tool drags: scrubby zoom or a zoom rectangle (zoom_tool.rs); clicks step below.
         if tool == Tool::Zoom && crate::zoom_tool::drag(app, &ctx, &mut view, &xf, &buttons, response.interact_pointer_pos()) {
@@ -1997,8 +2015,10 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
             let d = xf.to_doc(p);
             match tool {
                 Tool::Zoom => {
-                    let nz = zoom_step(view.zoom, if zoom_out(click_mods.alt) { -1 } else { 1 });
-                    zoom_about(&mut view, &xf, p, nz);
+                    // From the target, so a click during a glide steps on from where it is going.
+                    let nz = zoom_step(target.zoom, if zoom_out(click_mods.alt) { -1 } else { 1 });
+                    crate::zoom_tool::click_zoom(app, &mut view, &xf, p, nz);
+                    click_zoomed = true;
                 }
                 // A click with the (temporary) Hand does nothing, never the tool underneath.
                 Tool::Hand => {}
@@ -2206,6 +2226,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     if primary && app.ui.extras.rulers {
         crate::rulers::draw_rulers(app, ui, full, &xf);
     }
+    let view = crate::zoom_tool::glide_end(&ctx, view_key, &shown, &target, view, animated, click_zoomed);
     if primary {
         app.ui.views[idx] = view.clone();
     }
@@ -2390,20 +2411,18 @@ fn draw_drag_preview(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &View
         app.trail = None;
         return;
     };
+    let last = d.points.last().map(|p| [p[0], p[1]]).unwrap_or(d.start);
+    crate::tool_feedback::drag_values(app, painter.ctx(), xf.to_screen(last[0] as f32, last[1] as f32), d);
     // Dragging the selection: its own ants follow the pointer (`selection_shown_offset`).
     if d.sel_move.is_some() {
         return;
     }
-    let last = d.points.last().map(|p| [p[0], p[1]]).unwrap_or(d.start);
     if d.pick_box {
         let r = Rect::from_two_pos(xf.to_screen(d.start[0] as f32, d.start[1] as f32), xf.to_screen(last[0] as f32, last[1] as f32));
         crate::tool_feedback::draw_ants(painter, &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], true);
         return;
     }
     let marquee = matches!(d.tool, Tool::RectMarquee | Tool::EllipseMarquee).then(|| marquee_corners(&app.ui.tool_options, d, last));
-    if let Some((a, b)) = marquee {
-        draw_marquee_readout(painter.ctx(), xf.to_screen(last[0] as f32, last[1] as f32), marquee_readout(marquee_px(a, b)));
-    }
     match d.tool {
         // The canvas shows the live stroke itself (`LiveStroke`).
         Tool::Brush | Tool::Pencil | Tool::Eraser => {}

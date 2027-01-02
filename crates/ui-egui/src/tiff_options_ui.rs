@@ -9,6 +9,8 @@ use crate::{ExportSettings, PhotocraftApp};
 
 /// A save waiting on the TIFF Options answer.
 pub struct Prompt {
+    /// The document being saved, whichever tab is in front when the answer comes.
+    doc: photocraft_doc::DocId,
     /// Where the document goes.
     pub path: String,
     /// "Discard Layers and Save a Copy".
@@ -26,7 +28,9 @@ pub fn is_tiff_path(path: &str) -> bool {
 /// Whether saving the active document to `path` should go through the prompt: a TIFF that
 /// would carry layer data, with the preference on.
 pub fn wants_prompt(app: &PhotocraftApp, path: &str) -> bool {
-    if !is_tiff_path(path) || !app.session.prefs().file_handling.ask_before_saving_layered_tiff {
+    // A save that a closing document waits on must happen now: it keeps the layers. Parking it
+    // would close the document unsaved.
+    if !is_tiff_path(path) || !app.session.prefs().file_handling.ask_before_saving_layered_tiff || app.discard.is_some() {
         return false;
     }
     app.session.active().is_some_and(|st| photocraft_io::tiff_layers::would_write_layers(&st.doc))
@@ -34,7 +38,8 @@ pub fn wants_prompt(app: &PhotocraftApp, path: &str) -> bool {
 
 /// Parks the save behind the prompt.
 pub fn park(app: &mut PhotocraftApp, path: String) {
-    app.tiff_options = Some(Prompt { path, discard_layers: false, dont_ask_again: false });
+    let Some(doc) = app.session.active().map(|s| s.doc.id) else { return };
+    app.tiff_options = Some(Prompt { doc, path, discard_layers: false, dont_ask_again: false });
 }
 
 pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -67,7 +72,14 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             app.session.edit_prefs(|prefs| prefs.file_handling.ask_before_saving_layered_tiff = false);
         }
         let settings = ExportSettings { tiff_layers: !p.discard_layers, ..Default::default() };
-        if let Err(e) = app.write_document(p.path.clone(), &settings) {
+        let saved = match app.session.documents().iter().position(|d| d.doc.id == p.doc) {
+            Some(i) => {
+                app.session.set_active(i);
+                app.write_document(p.path.clone(), &settings).map(|_| ())
+            }
+            None => Err("the document was closed".to_string()),
+        };
+        if let Err(e) = saved {
             app.ui.status = crate::i18n::fmt(tl!("Save failed: {error}"), &[("error", &e)]);
             app.ui.status_error = true;
         }

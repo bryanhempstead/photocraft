@@ -407,6 +407,7 @@ impl Session {
         let label = format!("Opening {name}");
         let name_w = name.to_string();
         let name_a = name.to_string();
+        let prefs = self.prefs().clone();
         self.start_job(
             OPEN_JOB,
             json!({"name": name}),
@@ -420,10 +421,12 @@ impl Session {
                 };
                 ctx.check()?;
                 ctx.progress(0.02, "Decoding");
-                ctx.stage(0.02, 1.0, "Decoding", |ctl| photocraft_io::import_with(&name_w, &bytes, ctl)).map_err(|e| match e {
+                let mut r = ctx.stage(0.02, 1.0, "Decoding", |ctl| photocraft_io::import_with(&name_w, &bytes, ctl)).map_err(|e| match e {
                     photocraft_io::IoError::Cancelled => EngineError::Cancelled,
                     e => EngineError::Other(e.to_string()),
-                })
+                })?;
+                r.warnings.extend(crate::file_cmds::apply_open_prefs(&prefs, &name_w, &bytes, &mut r.document));
+                Ok(r)
             },
             move |s, r: photocraft_io::ImportResult| {
                 let (index, color) = s.open_document(r.document, None);

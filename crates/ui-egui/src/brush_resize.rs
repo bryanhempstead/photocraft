@@ -29,8 +29,11 @@ const SIZE: std::ops::RangeInclusive<f32> = 1.0..=MAX_BRUSH_SIZE;
 pub struct Resize {
     /// Where the drag began, in document pixels: the circle stays there.
     pub anchor: [f64; 2],
-    /// The brush's diameter and hardness when it began.
+    /// The brush's diameter and hardness when it began (opacity when `opacity`).
     pub start: (f32, f32),
+    /// Preferences › Tools › Vary Round Brush Hardness Based on HUD Vertical Movement is off:
+    /// up and down set the opacity instead.
+    pub opacity: bool,
     /// The `coalesce` key of this drag's `tools.setBrush` calls.
     key: u64,
     /// Begun by an Alt+right-drag (#297): it ends when the right button is up.
@@ -77,7 +80,9 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, ar
                 return false;
             }
             let b = &app.session.tools.brush;
-            app.brush_resize = Some(Resize { anchor: [x, y], start: (b.size, b.hardness), key: KEY.fetch_add(1, Ordering::Relaxed), secondary: armed });
+            let opacity = !app.session.prefs().tools.vary_round_brush_hardness_on_hud;
+            let start = (b.size, if opacity { b.opacity } else { b.hardness });
+            app.brush_resize = Some(Resize { anchor: [x, y], start, opacity, key: KEY.fetch_add(1, Ordering::Relaxed), secondary: armed });
             true
         }
         ToolEvent::Move { x, y, .. } => match app.brush_resize {
@@ -108,12 +113,14 @@ pub fn release_stale(app: &mut PhotocraftApp, secondary_down: bool) {
 fn update(app: &mut PhotocraftApp, r: Resize, x: f64, y: f64) {
     // Right is bigger on screen, also in a flipped view (View › Flip Horizontal).
     let dx = (x - r.anchor[0]) * if app.ui.view.flip_horizontal { -1.0 } else { 1.0 };
-    let (size, hardness) = resized(r.start, dx, y - r.anchor[1], app.current_zoom());
+    let (size, vertical) = resized(r.start, dx, y - r.anchor[1], app.current_zoom());
     let b = &app.session.tools.brush;
-    if b.size == size && b.hardness == hardness {
+    if b.size == size && (if r.opacity { b.opacity } else { b.hardness }) == vertical {
         return;
     }
-    let p = json!({ "brush": { "size": size, "hardness": hardness }, "coalesce": format!("brush-resize:{}", r.key) });
+    let mut brush = json!({ "size": size });
+    brush[if r.opacity { "opacity" } else { "hardness" }] = json!(vertical);
+    let p = json!({ "brush": brush, "coalesce": format!("brush-resize:{}", r.key) });
     if let Err(e) = app.run("tools.setBrush", p) {
         app.ui.status = e;
     }
@@ -127,18 +134,22 @@ pub fn draw(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform) -> boo
     let b = &app.session.tools.brush;
     let c = xf.to_screen(r.anchor[0] as f32, r.anchor[1] as f32);
     let radius = (b.size / 2.0 * xf.zoom).max(1.0);
-    tip_preview(painter, c, radius, b.hardness, Color32::from_rgba_unmultiplied(255, 0, 0, 110));
+    // Preferences › Cursors › Brush Preview Color; in opacity mode the tint shows the opacity.
+    let [cr, cg, cb] = photocraft_engine::prefs::parse_hex(&app.session.prefs().cursors.brush_preview_color).unwrap_or([255, 0, 0]);
+    let alpha = if r.opacity { 20.0 + 160.0 * b.opacity.clamp(0.0, 1.0) } else { 110.0 };
+    tip_preview(painter, c, radius, b.hardness, Color32::from_rgba_unmultiplied(cr, cg, cb, alpha as u8));
     painter.circle_stroke(c, radius + 0.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
     painter.circle_stroke(c, radius, Stroke::new(1.0, Color32::from_white_alpha(220)));
     // Photoshop hides the pointer while the circle stays put.
     painter.ctx().set_cursor_icon(egui::CursorIcon::None);
     let at = painter.ctx().pointer_latest_pos().unwrap_or(c);
+    let (label, value) = if r.opacity { (tl!("Opacity:"), b.opacity) } else { (tl!("Hardness:"), b.hardness) };
     crate::canvas::draw_readout(
         painter.ctx(),
         "brush-resize-readout",
         at,
-        [tl!("Diameter:"), tl!("Hardness:")],
-        [format!("{} px", b.size.round() as i64), format!("{}%", (b.hardness * 100.0).round() as i64)],
+        [tl!("Diameter:"), label],
+        [format!("{} px", b.size.round() as i64), format!("{}%", (value * 100.0).round() as i64)],
     );
     true
 }
@@ -231,6 +242,48 @@ mod tests {
             let new: Vec<&str> = app.session.journal[j0..].iter().map(|(id, _)| id.as_str()).collect();
             assert_eq!(new, ["tools.setBrush"], "{tool:?}");
             assert_eq!(app.session.journal.last().unwrap().1["brush"], json!({"size": 80.0f32, "hardness": 0.6f32}));
+        }
+    }
+
+    #[test]
+    fn hud_vertical_movement_preference_picks_hardness_or_opacity() {
+        for hardness in [true, false] {
+            let mut app = app(Tool::Brush);
+            app.run("prefs.set", json!({"path": "tools.varyRoundBrushHardnessOnHud", "value": hardness})).unwrap();
+            app.run("tools.setBrush", json!({"brush": {"opacity": 0.4}})).unwrap();
+            tool_event(&mut app, ToolEvent::Down { x: 100.0, y: 100.0, pressure: 1.0 }, CTRL_ALT);
+            // 100 screen points down: half the travel.
+            tool_event(&mut app, ToolEvent::Up { x: 100.0, y: 200.0 }, CTRL_ALT);
+            let b = &app.session.tools.brush;
+            let want = if hardness { (0.7, 0.4) } else { (0.2, 0.9) };
+            assert_eq!((b.hardness, b.opacity), want, "vary hardness {hardness}");
+        }
+    }
+
+    /// The colours the HUD brush preview is filled with during a resize.
+    fn preview_colors(h: &Harness<'static, PhotocraftApp>) -> Vec<Color32> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) => m.vertices.first().map(|v| v.color),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hud_preview_uses_the_brush_preview_color() {
+        for (hex, rgb) in [(None, [255, 0, 0]), (Some("#00ff40"), [0, 255, 64])] {
+            let mut a = app(Tool::Brush);
+            if let Some(hex) = hex {
+                a.run("prefs.set", json!({"path": "cursors.brushPreviewColor", "value": hex})).unwrap();
+            }
+            a.sync_views();
+            let mut h = canvas(a);
+            alt_right_drag(&mut h, vec2(10.0, 0.0));
+            let want = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 110);
+            assert!(preview_colors(&h).contains(&want), "{hex:?}: {:?}", preview_colors(&h));
         }
     }
 

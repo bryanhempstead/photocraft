@@ -414,3 +414,36 @@ fn command_i_inverts_the_targeted_mask() {
     let mask = &st.doc.layer(st.active_layer.unwrap()).unwrap().mask.as_ref().unwrap().surface;
     assert_eq!(mask.sample_channel(10, 10, 0), 0.0, "reveal all → hide all");
 }
+
+/// Preferences › Tools › Double-Click Layer Mask Launches Select and Mask.
+#[test]
+fn double_click_on_a_layer_mask_opens_select_and_mask_or_its_properties() {
+    for launches in [true, false] {
+        let (mut s, masked, _) = session();
+        s.execute("prefs.set", json!({"path": "tools.doubleClickLayerMaskLaunchesSelectAndMask", "value": launches})).unwrap();
+        let mut h = harness(s, 0, 1.0, 290.0);
+        h.state_mut().ui.panels.properties = false;
+        h.state_mut().ui.dock_tabs.properties = 1;
+        h.run_steps(3);
+        let (thumbs, _) = recorded(&h.ctx, masked).expect("mask thumbnails drawn");
+        let at = thumbs[0].1.center();
+        h.hover_at(at);
+        h.run_steps(1);
+        // Each event gets its own 1/4 s frame here: widen the double-click window to match.
+        h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 1.0);
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(4);
+        let app = h.state();
+        let dialog = app.ui.dialogs.iter().find(|d| d.fields.get("__command") == Some(&json!("select.refineEdge")));
+        assert_eq!(dialog.is_some(), launches, "launches {launches}: {:?}", app.ui.status);
+        if let Some(d) = dialog {
+            assert_eq!(d.fields.get("output"), Some(&json!("layerMask")), "refines the mask");
+            assert!(app.session.active().unwrap().doc.selection.is_some(), "the mask is what it refines");
+        } else {
+            assert!(app.ui.panels.properties && app.ui.dock_tabs.properties == 0, "the mask's Properties");
+            assert!(app.session.active().unwrap().doc.selection.is_none());
+        }
+    }
+}

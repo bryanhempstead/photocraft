@@ -177,6 +177,31 @@ pub fn value_field(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive
     resp
 }
 
+fn accel_id() -> egui::Id {
+    egui::Id::new("pc-scrubby-acceleration")
+}
+
+/// Preferences › Enhanced Controls › Scrubby Slider Acceleration, mirrored into the context each
+/// frame (`workspace_ui::windows`).
+pub fn set_scrubby_acceleration(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(accel_id(), on));
+}
+
+/// How much faster than the steady rate a scrub goes: with acceleration, a quick drag covers up
+/// to [`MAX_ACCELERATION`] times as much; a slow one is unchanged.
+fn scrub_factor(ctx: &egui::Context) -> f64 {
+    if !ctx.data(|d| d.get_temp(accel_id())).unwrap_or(false) {
+        return 1.0;
+    }
+    let speed = ctx.input(|i| i.pointer.delta().x.abs() / i.stable_dt.max(1e-3));
+    let factor = f64::from(speed) / ACCELERATE_ABOVE;
+    if factor.is_finite() { factor.clamp(1.0, MAX_ACCELERATION) } else { 1.0 }
+}
+
+/// Drag speed (points a second) above which a scrub accelerates.
+const ACCELERATE_ABOVE: f64 = 300.0;
+const MAX_ACCELERATION: f64 = 5.0;
+
 /// The number in a [`value_field`]. A typed number applies as it's typed; arithmetic waits for
 /// Enter, Tab or click-away, because per keystroke `5/2` would land first and a caller that
 /// rounds it would cut `5/2*2` short. `changed()` means a new value, not just a keystroke.
@@ -189,7 +214,7 @@ fn number_edit(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32
     let mut resp = ui.add(
         egui::DragValue::new(value)
             .range(range)
-            .speed(if fine { 0.01 } else { 0.5 })
+            .speed(if fine { 0.01 } else { 0.5 } * scrub_factor(ui.ctx()))
             .custom_formatter(move |v, _| if fine { fmt_num2(v) } else { fmt_num(v) })
             .update_while_editing(!math)
             // Focus is read when parsing, not above: Tab hands it on inside `ui.add`.
@@ -807,6 +832,37 @@ mod tests {
         h.run();
         let (v, ok) = *h.state();
         ok.unwrap_or(v)
+    }
+
+    /// Preferences › Enhanced Controls › Scrubby Slider Acceleration: fast drags go further.
+    #[test]
+    fn scrubby_slider_acceleration_speeds_up_fast_drags_only() {
+        use egui_kittest::Harness;
+        let scrub = |accelerate: bool, step: f32| {
+            let mut h = Harness::builder().with_size(egui::vec2(600.0, 100.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+                move |ui, v: &mut f32| {
+                    super::set_scrubby_acceleration(ui.ctx(), accelerate);
+                    super::value_field(ui, v, 0.0..=100_000.0, "px", 90.0);
+                },
+                0.0,
+            );
+            h.run_steps(2);
+            let mut p = egui::pos2(40.0, 12.0);
+            h.event(egui::Event::PointerMoved(p));
+            h.run_steps(1);
+            h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            h.run_steps(1);
+            for _ in 0..10 {
+                p.x += step;
+                h.event(egui::Event::PointerMoved(p));
+                h.run_steps(1);
+            }
+            *h.state()
+        };
+        // 40 points a frame is 2400 points a second; 2 is a slow 120.
+        assert!(scrub(true, 40.0) > scrub(false, 40.0) * 3.0, "{} vs {}", scrub(true, 40.0), scrub(false, 40.0));
+        assert_eq!(scrub(true, 2.0), scrub(false, 2.0), "slow drags are the same");
+        assert!(scrub(false, 40.0) > 0.0);
     }
 
     /// Plain digits apply as they're typed; arithmetic doesn't report a change until it's committed.

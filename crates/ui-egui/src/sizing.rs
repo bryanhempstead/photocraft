@@ -58,6 +58,9 @@ pub fn open(app: &mut PhotocraftApp, command: &str) -> Option<u64> {
     f.insert("__origH".into(), json!(h));
     f.insert("__origRes".into(), json!(res));
     f.insert("__unit".into(), json!(unit));
+    let u = &app.session.prefs().units_and_rulers;
+    f.insert("__columnWidth".into(), json!(u.column_width));
+    f.insert("__gutter".into(), json!(u.gutter));
     f.insert("__bytesPerPixel".into(), json!(d.layers.first().and_then(|l| l.surface()).map_or(4, |s| s.format().bytes_per_pixel())));
     f.insert("width".into(), json!(w));
     f.insert("height".into(), json!(h));
@@ -102,6 +105,18 @@ fn from_unit(v: f64, unit: &str, orig: f64, res: f64) -> f64 {
     }
 }
 
+/// The "Columns" width unit (Preferences › Units & Rulers, sizes in points): `n` columns are
+/// `n` column widths with `n - 1` gutters between them, in pixels at `ppi`.
+pub fn columns_to_px(n: f64, column: f64, gutter: f64, ppi: f64) -> f64 {
+    if n > 0.0 { (n * column + (n - 1.0) * gutter).max(0.0) / 72.0 * ppi.max(1.0) } else { 0.0 }
+}
+
+/// Inverse of [`columns_to_px`] (0 for an empty width, or columns of no size).
+pub fn px_to_columns(px: f64, column: f64, gutter: f64, ppi: f64) -> f64 {
+    let points = px / ppi.max(1.0) * 72.0;
+    if points > 0.0 && column + gutter > 0.0 { ((points + gutter) / (column + gutter)).max(0.0) } else { 0.0 }
+}
+
 pub fn human_bytes(b: f64) -> String {
     if b >= 1024.0 * 1024.0 * 1024.0 {
         format!("{:.2}G", b / (1024.0 * 1024.0 * 1024.0))
@@ -136,26 +151,51 @@ fn info_row(ui: &mut egui::Ui, k: &str, v: String) {
 
 /// Width / height field in the current unit, writing back pixels. Returns true when edited.
 fn dim_field(ui: &mut egui::Ui, f: &mut Map<String, Value>, key: &str, orig_key: &str, id: &str) -> bool {
-    let unit = f.get("__unit").and_then(Value::as_str).unwrap_or("px").to_string();
+    let columns = key == "width" && f.get("__columns").and_then(Value::as_bool) == Some(true);
+    let unit = if columns { "col".to_string() } else { f.get("__unit").and_then(Value::as_str).unwrap_or("px").to_string() };
     let res = f.get("resolution").and_then(Value::as_f64).unwrap_or(num(f, "__origRes"));
     let orig = num(f, orig_key);
     let px = num(f, key);
-    let mut v = to_unit(px, &unit, orig, res) as f32;
+    let (column, gutter) = (num(f, "__columnWidth"), num(f, "__gutter"));
+    // Canvas Size's Relative width is a difference: each column adds itself and one gutter.
+    let relative = f.get("relative").and_then(Value::as_bool) == Some(true);
+    let step = (column + gutter).max(1e-6) / 72.0 * res.max(1.0);
+    let mut v = match (columns, relative) {
+        (true, true) => px / step,
+        (true, false) => px_to_columns(px, column, gutter, res),
+        _ => to_unit(px, &unit, orig, res),
+    } as f32;
     let range = if unit == "px" { -300000.0..=300000.0 } else { -30000.0..=30000.0 };
     let changed = crate::widgets::value_field(ui, &mut v, range, "", 90.0).changed();
     if changed {
-        let px = from_unit(v as f64, &unit, orig, res);
+        let px = match (columns, relative) {
+            (true, true) => v as f64 * step,
+            (true, false) => columns_to_px(v as f64, column, gutter, res),
+            _ => from_unit(v as f64, &unit, orig, res),
+        };
         f.insert(key.into(), json!(if unit == "px" { px.round() } else { px }));
     }
     let _ = id;
     changed
 }
 
-fn unit_dropdown(ui: &mut egui::Ui, f: &mut Map<String, Value>, id: &str) {
-    let mut unit = f.get("__unit").and_then(Value::as_str).unwrap_or("px").to_string();
-    let opts: Vec<(String, &str)> = UNITS.iter().map(|(k, l)| (k.to_string(), *l)).collect();
+/// The unit list beside a field. The width's also offers Columns (the height keeps its unit).
+fn unit_dropdown(ui: &mut egui::Ui, f: &mut Map<String, Value>, id: &str, width: bool) {
+    let columns = width && f.get("__columns").and_then(Value::as_bool) == Some(true);
+    let mut unit = if columns { "col".to_string() } else { f.get("__unit").and_then(Value::as_str).unwrap_or("px").to_string() };
+    let mut opts: Vec<(String, &str)> = UNITS.iter().map(|(k, l)| (k.to_string(), *l)).collect();
+    if width {
+        opts.push(("col".to_string(), "Columns"));
+    }
     if crate::widgets::dropdown(ui, id, &mut unit, &opts, 110.0) {
-        f.insert("__unit".into(), json!(unit));
+        if unit == "col" {
+            f.insert("__columns".into(), json!(true));
+        } else {
+            if width {
+                f.remove("__columns");
+            }
+            f.insert("__unit".into(), json!(unit));
+        }
     }
 }
 
@@ -173,13 +213,13 @@ fn image_size(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     let w_row = ui.horizontal(|ui| {
         label(ui, tl!("Width:"), 90.0);
         let c = dim_field(ui, f, "width", "__origW", "is-w");
-        unit_dropdown(ui, f, "is-unit-w");
+        unit_dropdown(ui, f, "is-unit-w", true);
         c
     });
     let h_row = ui.horizontal(|ui| {
         label(ui, tl!("Height:"), 90.0);
         let c = dim_field(ui, f, "height", "__origH", "is-h");
-        unit_dropdown(ui, f, "is-unit-h");
+        unit_dropdown(ui, f, "is-unit-h", false);
         c
     });
     let (w_changed, h_changed) = (w_row.inner, h_row.inner);
@@ -278,12 +318,12 @@ fn canvas_size(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     ui.horizontal(|ui| {
         label(ui, tl!("Width:"), 90.0);
         dim_field(ui, f, "width", "__origW", "cs-w");
-        unit_dropdown(ui, f, "cs-unit-w");
+        unit_dropdown(ui, f, "cs-unit-w", true);
     });
     ui.horizontal(|ui| {
         label(ui, tl!("Height:"), 90.0);
         dim_field(ui, f, "height", "__origH", "cs-h");
-        unit_dropdown(ui, f, "cs-unit-h");
+        unit_dropdown(ui, f, "cs-unit-h", false);
     });
     ui.horizontal(|ui| {
         label(ui, "", 90.0);
@@ -406,6 +446,47 @@ mod tests {
         d.fields.insert("anchor".into(), json!("topLeft"));
         crate::dialogs::confirm(&mut app, id).unwrap();
         assert_eq!(app.session.active().unwrap().doc.size, photocraft_doc::Size::new(120, 50));
+    }
+
+    #[test]
+    fn columns_convert_both_ways() {
+        // 3 columns of 180 pt with 12 pt gutters are 564 pt.
+        assert_eq!(columns_to_px(3.0, 180.0, 12.0, 72.0), 564.0);
+        assert_eq!(columns_to_px(1.0, 180.0, 12.0, 144.0), 360.0);
+        assert!((px_to_columns(564.0, 180.0, 12.0, 72.0) - 3.0).abs() < 1e-9);
+        assert_eq!((columns_to_px(0.0, 180.0, 12.0, 72.0), px_to_columns(0.0, 180.0, 12.0, 72.0), px_to_columns(10.0, 0.0, 0.0, 72.0)), (0.0, 0.0, 0.0));
+    }
+
+    /// Image Size and Canvas Size take a width in Columns from Preferences › Units & Rulers.
+    #[test]
+    fn a_width_typed_in_columns_resizes_to_the_column_preferences() {
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        for command in ["image.imageSize", "image.canvasSize"] {
+            for (column, gutter, px) in [(72.0, 36.0, 288), (100.0, 0.0, 300)] {
+                let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+                app.session.execute("file.new", json!({"width": 500, "height": 100, "resolution": 72})).unwrap();
+                app.session.execute("prefs.set", json!({"values": {"unitsAndRulers.columnWidth": column, "unitsAndRulers.gutter": gutter}})).unwrap();
+                let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app| crate::dialogs::show(app, ui.ctx()), app);
+                PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+                let id = open(h.state_mut(), command).unwrap();
+                h.state_mut().ui.dialog_mut(id).unwrap().fields.insert("__columns".into(), json!(true));
+                h.run_steps(3);
+                let width = h.query_all_by_role(Role::SpinButton).next().map(|n| n.rect()).expect("the Width field");
+                h.hover_at(width.center());
+                h.run_steps(1);
+                h.drag_at(width.center());
+                h.run_steps(1);
+                h.drop_at(width.center());
+                h.run_steps(2);
+                h.event(egui::Event::Text("3".into()));
+                h.run_steps(1);
+                h.key_press(egui::Key::Tab);
+                h.run_steps(3);
+                crate::dialogs::confirm(h.state_mut(), id).unwrap();
+                assert_eq!(h.state().session.active().unwrap().doc.size.width, px, "{command} {column}/{gutter}");
+            }
+        }
     }
 
     /// #441: a typed zero width showed "0 px × 1 px" while OK resized to 1×1.

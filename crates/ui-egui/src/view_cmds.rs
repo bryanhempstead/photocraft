@@ -344,7 +344,7 @@ pub fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
         return PIXEL_ASPECTS.contains(&k).then(|| o.pixel_aspect == k);
     }
     if let Some(k) = id.strip_prefix("type.fontPreviewSize.") {
-        return FONT_PREVIEW.contains(&k).then(|| o.font_preview_size == k);
+        return FONT_PREVIEW.contains(&k).then(|| app.session.prefs().type_.font_preview.name() == k);
     }
     if let Some(k) = id.strip_prefix("type.languageOptions.") {
         return if k == "middleEasternAndSouthAsianComposer" {
@@ -534,6 +534,9 @@ fn run(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Res
     }
     if let Some(k) = id.strip_prefix("type.fontPreviewSize.") {
         o.font_preview_size = k.to_string();
+        if let Some(size) = photocraft_engine::prefs::FontPreview::parse(k) {
+            app.session.edit_prefs(|p| p.type_.font_preview = size);
+        }
         return Ok(json!(k));
     }
     if let Some(k) = id.strip_prefix("type.languageOptions.") {
@@ -1011,17 +1014,28 @@ fn front(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Val
 fn save_a_copy(app: &mut PhotocraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     let stem = st.doc.name.rsplit_once('.').map_or(st.doc.name.as_str(), |(a, _)| a).to_string();
-    let suggested = format!("{stem} copy.psd");
+    let suggested = format!("{stem} copy.{}", app.session.prefs().file_handling.cased_extension("psd"));
     let path = app.services.pick_save.as_mut().and_then(|f| f(&suggested)).ok_or("cancelled")?;
+    // "Ask" for PSD compatibility or previews: the copy is written from the prompt.
+    if crate::psd_options_ui::park(app, &path, true) {
+        return Ok(json!({"path": path, "warnings": []}));
+    }
+    let settings = crate::psd_options_ui::settings(app);
+    let warnings = write_copy(app, &path, &settings)?;
+    Ok(json!({"path": path, "warnings": warnings}))
+}
+
+/// Encodes the active document and writes a copy to `path`; returns the export warnings.
+pub(crate) fn write_copy(app: &mut PhotocraftApp, path: &str, settings: &crate::ExportSettings) -> Result<Vec<String>, String> {
     let export = app.services.export.as_ref().ok_or("no exporter configured")?;
     let doc = app.session.active().ok_or("no document")?.doc.clone();
-    let (bytes, warnings) = export(&doc, &path, &crate::ExportSettings::default())?;
+    let (bytes, warnings) = export(&doc, path, settings)?;
     let write = app.services.write.as_mut().ok_or("no writer configured")?;
-    write(&path, &bytes)?;
+    write(path, &bytes)?;
     app.ui.status = format!("Saved a copy as {path}");
     app.ui.status_error = false;
-    crate::notices::io_warnings(app, &format!("Saved a copy as {}", crate::file_open::display_name(&path)), &warnings);
-    Ok(json!({"path": path, "warnings": warnings}))
+    crate::notices::io_warnings(app, &format!("Saved a copy as {}", crate::file_open::display_name(path)), &warnings);
+    Ok(warnings)
 }
 
 #[cfg(test)]

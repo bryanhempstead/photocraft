@@ -128,6 +128,30 @@ pub fn preview(engine: &mut crate::TextEngine, style: &CharStyle, c: char, px: u
     (px, rgba.into_iter().map(|p| p[3]).collect())
 }
 
+/// An 8-bit coverage picture of `text` on one line in `style`, `px` pixels per em (the font
+/// menu's sample): (width, height, alpha bytes). The baseline sits at 1.05 em of 1.4 em.
+pub fn sample(engine: &mut crate::TextEngine, style: &CharStyle, text: &str, px: u32) -> (u32, u32, Vec<u8>) {
+    let px = px.clamp(4, 256);
+    let mut st = style.clone();
+    st.size_pt = px as f32;
+    let layer = TextLayer { runs: vec![TextRun { len: text.len(), style: st }], text: text.to_string(), ..Default::default() };
+    let layout = engine.layout(&layer, 72.0);
+    let [x0, x1] = layout.bounds().map_or([0.0; 2], |b| [b[0], b[2]]);
+    let w = (x1 - x0).ceil().clamp(1.0, (px * 8) as f32) as u32;
+    let h = (px * 7).div_ceil(5);
+    let fmt = PixelFormat::new(ColorMode::Rgb, SampleType::U8, true);
+    let r = crate::render::rasterize_warped(
+        &layout,
+        &Affine::translate(f64::from(-x0), f64::from(px as f32 * 1.05)),
+        fmt,
+        photocraft_doc::text::AntiAlias::Smooth,
+        None,
+    );
+    let mut rgba = vec![[0u8; 4]; (w as usize) * (h as usize)];
+    r.surface.read_rgba8_into(photocraft_geom::Rect::new(0, 0, w as i32, h as i32), &mut rgba);
+    (w, h, rgba.into_iter().map(|p| p[3]).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

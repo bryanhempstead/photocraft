@@ -186,7 +186,7 @@ fn truetype_collections_load() {
     assert!(names.iter().any(|n| n == "Inter") && names.iter().any(|n| n == "JetBrains Mono"), "{names:?}");
     assert_eq!(db.faces("JetBrains Mono").len(), before + 1);
     // Layout with the TTC-backed face works.
-    let mut e = TextEngine { fonts: db, layouter: crate::layout::Layouter::new() };
+    let mut e = TextEngine { fonts: db, layouter: crate::layout::Layouter::new(), glyph_protection: None };
     let t = styled("mono", CharStyle { font_family: "JetBrains Mono".into(), ..Default::default() });
     let l = e.layout(&t, 72.0);
     assert!(l.glyphs.iter().all(|g| g.id != 0));
@@ -972,4 +972,53 @@ fn word_and_line_navigation() {
     assert_eq!(kept, char_index(text, l.lines[1].range.start), "kept column");
     assert_eq!(jumped, char_index(text, l.lines[1].range.end), "own column");
     assert!(jumped > kept);
+}
+
+/// Preferences › Type › Missing Glyph Protection: a character the chosen font lacks comes from
+/// another font, or (off) shows as the chosen font's missing-glyph box. A font that isn't there
+/// at all is substituted either way.
+#[test]
+fn missing_glyph_protection_chooses_between_a_fallback_and_the_missing_glyph_box() {
+    let mut e = TextEngine::new();
+    let mono = e.fonts.charmap(fonts::MONO_FAMILY, 400, false);
+    let only_inter = e.fonts.charmap(fonts::DEFAULT_FAMILY, 400, false).into_iter().find(|c| *c > '\u{a0}' && !mono.contains(c) && c.is_alphabetic()).unwrap();
+    let text = format!("a{only_inter}");
+    let layer = |family: &str| {
+        let style = CharStyle { font_family: family.into(), size_pt: 40.0, ..Default::default() };
+        photocraft_doc::TextLayer { runs: vec![TextRun { len: text.len(), style }], text: text.clone(), ..Default::default() }
+    };
+    let faces = |l: &crate::TextLayout| l.glyphs.iter().map(|g| (l.faces[g.face as usize].font.data.id(), g.id)).collect::<Vec<_>>();
+    e.glyph_protection = Some(true);
+    let on = faces(&e.layout(&layer(fonts::MONO_FAMILY), 72.0));
+    assert!(on.len() == 2 && on[1].1 != 0 && on[1].0 != on[0].0, "{only_inter:?} from a fallback: {on:?}");
+    e.glyph_protection = Some(false);
+    let off = faces(&e.layout(&layer(fonts::MONO_FAMILY), 72.0));
+    assert!(off.len() == 2 && off[1].1 == 0 && off[1].0 == off[0].0, "{only_inter:?} as the font's own box: {off:?}");
+    let gone = faces(&e.layout(&layer("No Such Family"), 72.0));
+    assert!(gone.iter().all(|g| g.1 != 0), "a missing font is still substituted: {gone:?}");
+}
+
+#[test]
+fn a_family_shows_its_own_name_in_another_language() {
+    let mut e = TextEngine::new();
+    e.fonts.register_font_data(crate::test_font::renamed(fonts::INTER_REGULAR, "Two Tongues", "二枚舌"));
+    assert!(e.fonts.families().iter().any(|f| f == "Two Tongues"));
+    assert_eq!(e.fonts.localized_family("Two Tongues", "ja-JP").as_deref(), Some("二枚舌"));
+    assert_eq!(e.fonts.localized_family("Two Tongues", "ja").as_deref(), Some("二枚舌"));
+    for none in ["en-US", "fr-FR", "zh-Hant", ""] {
+        assert_eq!(e.fonts.localized_family("Two Tongues", none), None, "{none}");
+    }
+    assert_eq!(e.fonts.localized_family("No Such Family", "ja"), None);
+}
+
+#[test]
+fn a_sample_draws_the_word_in_the_font() {
+    let mut e = TextEngine::new();
+    let style = |family: &str| CharStyle { font_family: family.into(), ..Default::default() };
+    let (w, h, a) = crate::glyphs::sample(&mut e, &style(fonts::DEFAULT_FAMILY), "Sample", 20);
+    assert_eq!(a.len(), (w * h) as usize);
+    assert!(h == 28 && w > 40 && w <= 160, "{w}x{h}");
+    assert!(a.iter().map(|&v| u32::from(v)).sum::<u32>() > 100 * 255);
+    let mono = crate::glyphs::sample(&mut e, &style(fonts::MONO_FAMILY), "Sample", 20);
+    assert_ne!((mono.0, mono.2), (w, a), "each family draws its own sample");
 }

@@ -34,6 +34,22 @@ impl Row {
     }
 }
 
+/// Preferences › Interface › Show Channels in Color: how colour channel `k`'s gray thumbnail is
+/// painted, as (colour under it, tint of the texture). RGB multiplies by the channel's colour; a
+/// CMYK ink shows on white, which is the ink colour plus the gray times what the ink takes away
+/// (alpha 0 makes the tint add).
+fn channel_tint(mode: photocraft_doc::ColorMode, k: usize) -> Option<(Option<Color32>, Color32)> {
+    use photocraft_doc::ColorMode;
+    match mode {
+        ColorMode::Rgb => [Color32::RED, Color32::GREEN, Color32::BLUE].get(k).map(|c| (None, *c)),
+        ColorMode::Cmyk => {
+            let [r, g, b] = *[[0u8, 255, 255], [255, 0, 255], [255, 255, 0], [0, 0, 0]].get(k)?;
+            Some((Some(Color32::from_rgb(r, g, b)), Color32::from_rgba_premultiplied(255 - r, 255 - g, 255 - b, 0)))
+        }
+        _ => None,
+    }
+}
+
 /// ⌘ = new selection, ⌘⇧ add, ⌘⌥ subtract, ⌘⌥⇧ intersect (Photoshop's thumbnail ⌘-clicks).
 pub fn load_operation(m: egui::Modifiers) -> &'static str {
     match (m.shift, m.alt) {
@@ -58,6 +74,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let gray_view = mask_view == Some(photocraft_engine::mask_view_cmds::MaskViewMode::Gray);
     let active_layer = st.active_layer;
     let mode = doc.pixel_format().mode;
+    let in_color = app.session.prefs().interface.show_channels_in_color;
     let colors = mode.color_channels();
     let quick = doc.quick_mask.is_some();
     let ctx = ui.ctx().clone();
@@ -155,7 +172,15 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let (thumb, uv) = fit_thumb(cell, doc.size.width, doc.size.height);
             let tex = if row == Row::LayerMask { mask_tex } else { thumbs.get(thumb_idx).copied() };
             if let Some(tex) = tex {
-                painter.image(tex, thumb, uv, Color32::WHITE);
+                let tint = match row {
+                    Row::Color(k) if in_color => channel_tint(mode, k),
+                    _ => None,
+                };
+                let (under, tint) = tint.unwrap_or((None, Color32::WHITE));
+                if let Some(under) = under {
+                    painter.rect_filled(thumb, 0.0, under);
+                }
+                painter.image(tex, thumb, uv, tint);
             }
             drawn.push((name.clone(), thumb));
             // Rows are painted: name them for screen readers and UI tests.
@@ -383,6 +408,41 @@ mod tests {
         assert_eq!(load_operation(m(true, false)), "add");
         assert_eq!(load_operation(m(false, true)), "subtract");
         assert_eq!(load_operation(m(true, true)), "intersect");
+    }
+
+    #[test]
+    fn show_channels_in_color_preference_tints_the_thumbnails() {
+        for (mode, want) in [
+            (None, [Color32::RED, Color32::GREEN, Color32::BLUE]),
+            (Some("cmyk"), [[0u8, 255, 255], [255, 0, 255], [255, 255, 0]].map(|[r, g, b]| Color32::from_rgba_premultiplied(255 - r, 255 - g, 255 - b, 0))),
+        ] {
+            for on in [false, true] {
+                let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+                app.run("file.new", json!({"width": 32, "height": 32})).unwrap();
+                if mode.is_some() {
+                    app.run("image.mode.cmyk", json!({})).unwrap();
+                }
+                app.run("prefs.set", json!({"path": "interface.showChannelsInColor", "value": on})).unwrap();
+                let ctx = egui::Context::default();
+                crate::theme::install_fonts(&ctx);
+                ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+                let mut out = ctx.run_ui(Default::default(), |ui| show(&mut app, ui));
+                out.textures_delta.clear();
+                // The texture tint of each thumbnail drawn.
+                let tints: Vec<Color32> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.brush.is_some() => Some(r.fill),
+                        egui::Shape::Mesh(m) => m.vertices.first().map(|v| v.color),
+                        _ => None,
+                    })
+                    .collect();
+                for c in want {
+                    assert_eq!(tints.contains(&c), on, "{mode:?} on {on}: {tints:?}");
+                }
+            }
+        }
     }
 
     #[test]

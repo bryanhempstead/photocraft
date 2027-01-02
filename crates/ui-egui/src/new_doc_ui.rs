@@ -121,14 +121,34 @@ fn clipboard_preset(f: &Map<String, Value>) -> Option<Preset> {
     Some((CLIPBOARD, dim(0)?, dim(1)?, 72.0))
 }
 
+/// Is this a print or photo preset (listed at 300 ppi), rather than a screen one?
+fn is_print(p: &Preset) -> bool {
+    p.3 >= 300.0
+}
+
+/// A preset at the resolutions of Preferences › Units & Rulers (`__printRes` / `__screenRes`):
+/// print presets keep their paper size at the print resolution, screen presets keep their pixels
+/// and take the screen resolution.
+fn sized(f: &Map<String, Value>, p: &Preset) -> (u32, u32, f32) {
+    let ppi = if is_print(p) { get_f(f, "__printRes", p.3) } else { get_f(f, "__screenRes", p.3) };
+    let ppi = if ppi.is_finite() && ppi > 0.0 { ppi } else { p.3 };
+    if !is_print(p) {
+        return (p.1, p.2, ppi);
+    }
+    let scale = |v: u32| (v as f32 * ppi / p.3).round().clamp(1.0, 300_000.0) as u32;
+    (scale(p.1), scale(p.2), ppi)
+}
+
 /// Apply a preset to the dialog fields.
 pub fn apply_preset(f: &mut Map<String, Value>, p: &Preset) {
-    f.insert("width".into(), json!(p.1));
-    f.insert("height".into(), json!(p.2));
-    f.insert("resolution".into(), json!(p.3));
+    let (w, h, ppi) = sized(f, p);
+    f.insert("width".into(), json!(w));
+    f.insert("height".into(), json!(h));
+    f.insert("resolution".into(), json!(ppi));
     f.insert("__preset".into(), json!(p.0));
+    f.remove("__columns");
     // Print and photo presets are specified in inches, screen presets in pixels.
-    f.insert("__unit".into(), json!(if p.3 >= 300.0 { "in" } else { "px" }));
+    f.insert("__unit".into(), json!(if is_print(p) { "in" } else { "px" }));
 }
 
 /// Fields `file.new` takes (drops the dialog's `__` UI keys).
@@ -142,13 +162,18 @@ pub fn command_params(f: &Map<String, Value>) -> Value {
 pub fn set_resolution(f: &mut Map<String, Value>, new_ppi: f32) {
     let old_ppi = get_f(f, "resolution", 72.0);
     f.insert("resolution".into(), json!(new_ppi));
-    if get_s(f, "__unit", "px") == "px" || !(old_ppi > 0.0 && new_ppi > 0.0) || old_ppi == new_ppi {
+    let physical_h = get_s(f, "__unit", "px") != "px";
+    // A width in columns is a physical size whatever the height's unit.
+    let physical_w = physical_h || in_columns(f);
+    if !physical_w || !(old_ppi > 0.0 && new_ppi > 0.0) || old_ppi == new_ppi {
         return;
     }
     let scale = new_ppi / old_ppi;
     let (w, h) = (get_f(f, "width", 1920.0), get_f(f, "height", 1080.0));
     f.insert("width".into(), px_value(w * scale));
-    f.insert("height".into(), px_value(h * scale));
+    if physical_h {
+        f.insert("height".into(), px_value(h * scale));
+    }
     f.remove("__preset");
 }
 
@@ -158,6 +183,11 @@ fn get_f(f: &Map<String, Value>, k: &str, d: f32) -> f32 {
 
 fn get_s(f: &Map<String, Value>, k: &str, d: &str) -> String {
     f.get(k).and_then(Value::as_str).unwrap_or(d).to_string()
+}
+
+/// Is the width shown in Columns? (The height keeps `__unit`, as in Photoshop.)
+fn in_columns(f: &Map<String, Value>) -> bool {
+    f.get("__columns").and_then(Value::as_bool) == Some(true)
 }
 
 fn small_label(ui: &mut egui::Ui, s: &str) {
@@ -229,18 +259,17 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                             if on {
                                 ui.painter().rect_stroke(r, t.radius, Stroke::new(1.5, t.accent), StrokeKind::Inside);
                             }
-                            page_icon(ui, Rect::from_center_size(pos2(r.center().x, r.top() + 34.0), vec2(40.0, 40.0)), p.1, p.2, &t);
+                            let (pw, ph, ppi) = sized(f, p);
+                            page_icon(ui, Rect::from_center_size(pos2(r.center().x, r.top() + 34.0), vec2(40.0, 40.0)), pw, ph, &t);
                             ui.painter().text(pos2(r.center().x, r.top() + 72.0), Align2::CENTER_CENTER, tl!(p.0), egui::FontId::proportional(12.0), t.text);
-                            let unit = if p.3 >= 300.0 { "in" } else { "px" };
-                            let size = if unit == "in" {
+                            let size = if is_print(p) {
                                 format!(
-                                    "{} x {} in @ {} ppi",
-                                    widgets::fmt_num(to_unit(p.1 as f32, "in", p.3) as f64),
-                                    widgets::fmt_num(to_unit(p.2 as f32, "in", p.3) as f64),
-                                    p.3
+                                    "{} x {} in @ {ppi} ppi",
+                                    widgets::fmt_num(to_unit(pw as f32, "in", ppi) as f64),
+                                    widgets::fmt_num(to_unit(ph as f32, "in", ppi) as f64),
                                 )
                             } else {
-                                format!("{} x {} px @ {} ppi", p.1, p.2, p.3)
+                                format!("{pw} x {ph} px @ {ppi} ppi")
                             };
                             ui.painter().text(pos2(r.center().x, r.top() + 90.0), Align2::CENTER_CENTER, size, egui::FontId::proportional(10.5), t.text_faint);
                             if resp.clicked() {
@@ -267,14 +296,31 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                 let mut unit = get_s(f, "__unit", "px");
                 small_label(ui, tl!("Width"));
                 ui.horizontal(|ui| {
-                    let mut w = to_unit(get_f(f, "width", 1920.0), &unit, ppi);
+                    let columns = in_columns(f);
+                    let (column, gutter) = (f64::from(get_f(f, "__columnWidth", 180.0)), f64::from(get_f(f, "__gutter", 12.0)));
+                    let px = get_f(f, "width", 1920.0);
+                    let mut w =
+                        if columns { crate::sizing::px_to_columns(f64::from(px), column, gutter, f64::from(ppi)) as f32 } else { to_unit(px, &unit, ppi) };
                     if widgets::value_field(ui, &mut w, 0.01..=300_000.0, "", 110.0).changed() {
-                        f.insert("width".into(), px_value(from_unit(w, &unit, ppi)));
+                        let px = if columns {
+                            crate::sizing::columns_to_px(f64::from(w), column, gutter, f64::from(ppi)).round() as f32
+                        } else {
+                            from_unit(w, &unit, ppi)
+                        };
+                        f.insert("width".into(), px_value(px));
                         f.remove("__preset");
                     }
-                    let opts: Vec<(String, &str)> = UNITS.iter().map(|u| (u.0.to_string(), u.1)).collect();
-                    if widgets::dropdown(ui, "nd-unit", &mut unit, &opts, 120.0) {
-                        f.insert("__unit".into(), json!(unit));
+                    let mut opts: Vec<(String, &str)> = UNITS.iter().map(|u| (u.0.to_string(), u.1)).collect();
+                    opts.push(("col".to_string(), "Columns"));
+                    let mut shown = if columns { "col".to_string() } else { unit.clone() };
+                    if widgets::dropdown(ui, "nd-unit", &mut shown, &opts, 120.0) {
+                        if shown == "col" {
+                            f.insert("__columns".into(), json!(true));
+                        } else {
+                            f.remove("__columns");
+                            f.insert("__unit".into(), json!(shown));
+                            unit = shown;
+                        }
                     }
                 });
                 small_label(ui, tl!("Height"));
@@ -391,7 +437,12 @@ mod tests {
         // Nothing on the clipboard: the dialog opens as before.
         let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         let f = app.new_document_fields();
-        assert_eq!(f, crate::state::UiState::new_document_fields());
+        // The app adds the resolution and column preferences to the plain fields.
+        let mut plain = f.clone();
+        for key in ["__printRes", "__screenRes", "__columnWidth", "__gutter", "resolution"] {
+            assert!(plain.remove(key).is_some(), "{key}");
+        }
+        assert_eq!(plain, crate::state::UiState::new_document_fields());
         assert!(clipboard_preset(&f).is_none());
         // Pixels copied in the app: the Clipboard preset takes their size, at 72 ppi, selected.
         app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
@@ -587,6 +638,45 @@ mod tests {
             click_at(&mut h, egui::pos2(label.right() + gap + 12.0, label.center().y));
             enter(&mut h);
             assert_eq!(created(&h), (256, 512, 72.0));
+        }
+
+        /// Width in Columns (Preferences › Units & Rulers): 3 columns of 72 pt with 36 pt gutters
+        /// are 288 px at 72 ppi; another column width gives another size.
+        #[test]
+        fn a_width_typed_in_columns_uses_the_column_preferences() {
+            for (column, gutter, px) in [(72.0, 36.0, 288), (100.0, 0.0, 300)] {
+                let mut h = harness();
+                h.state_mut()
+                    .session
+                    .execute("prefs.set", serde_json::json!({"values": {"unitsAndRulers.columnWidth": column, "unitsAndRulers.gutter": gutter}}))
+                    .unwrap();
+                let mut f = h.state_mut().new_document_fields();
+                f.insert("__columns".into(), serde_json::json!(true));
+                set_fields(&mut h, f);
+                type_into(&mut h, 0, "3");
+                enter(&mut h);
+                assert_eq!(created(&h), (px, 1080, 72.0));
+            }
+        }
+    }
+
+    /// Preferences › Units & Rulers print and screen resolutions size the presets.
+    #[test]
+    fn presets_follow_the_print_and_screen_resolutions() {
+        let preset = |category: &str, name: &str| *CATEGORIES.iter().find(|c| c.0 == category).unwrap().1.iter().find(|p| p.0 == name).unwrap();
+        for (print, screen, letter, web) in [(300.0, 72.0, (2550, 3300, 300.0), (1366, 768, 72.0)), (150.0, 96.0, (1275, 1650, 150.0), (1366, 768, 96.0))] {
+            let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+            app.session.execute("prefs.set", json!({"values": {"unitsAndRulers.printResolution": print, "unitsAndRulers.screenResolution": screen}})).unwrap();
+            let mut f = app.new_document_fields();
+            assert_eq!(f["resolution"].as_f64(), Some(screen), "the dialog starts at the screen resolution");
+            let size = |f: &serde_json::Map<String, Value>| (f["width"].as_u64().unwrap(), f["height"].as_u64().unwrap(), f["resolution"].as_f64().unwrap());
+            apply_preset(&mut f, &preset("Print", "Letter"));
+            assert_eq!(size(&f), letter);
+            app.session.execute("file.new", command_params(&f)).unwrap();
+            let d = &app.session.active().unwrap().doc;
+            assert_eq!((u64::from(d.size.width), u64::from(d.size.height), f64::from(d.resolution_dpi)), letter);
+            apply_preset(&mut f, &preset("Web", "Web Most Common"));
+            assert_eq!(size(&f), web);
         }
     }
 }

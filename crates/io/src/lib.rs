@@ -126,12 +126,52 @@ pub struct ExportOptions {
     /// Which part of the document's XMP packet a flat export embeds (PSD/PSB/`.pcraft`
     /// always keep everything). Everything by default, as Save As does; Export As offers None.
     pub xmp: XmpEmbed,
+    /// PSD/PSB without "Maximize Compatibility" (see [`PsdExportOptions::blank_composite`]).
+    pub psd_blank_composite: bool,
+    /// PSD/PSB with an image preview thumbnail (see [`PsdExportOptions::thumbnail`]).
+    pub psd_thumbnail: bool,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { encode: EncodeOptions::default(), force_psb: false, tiff_layers: false, xmp: XmpEmbed::All }
+        ExportOptions {
+            encode: EncodeOptions::default(),
+            force_psb: false,
+            tiff_layers: false,
+            xmp: XmpEmbed::All,
+            psd_blank_composite: false,
+            psd_thumbnail: false,
+        }
     }
+}
+
+/// The EXIF `ColorSpace` tag (0xA001, in the Exif IFD) of a TIFF-structured EXIF block:
+/// 1 is sRGB, 0xFFFF uncalibrated. `None` when missing or malformed.
+pub fn exif_color_space(exif: &[u8]) -> Option<u16> {
+    let b = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
+    let le = match b.get(..4)? {
+        [b'I', b'I', 42, 0] => true,
+        [b'M', b'M', 0, 42] => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| {
+        let s = b.get(o..o.checked_add(2)?)?;
+        let a = [*s.first()?, *s.get(1)?];
+        Some(if le { u16::from_le_bytes(a) } else { u16::from_be_bytes(a) })
+    };
+    let u32_at = |o: usize| {
+        let s = b.get(o..o.checked_add(4)?)?;
+        let a: [u8; 4] = s.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) })
+    };
+    // Where the entry of `tag` is in the directory at `ifd`.
+    let entry = |ifd: usize, tag: u16| {
+        let n = usize::from(u16_at(ifd)?);
+        (0..n).filter_map(|i| ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)).find(|&e| u16_at(e) == Some(tag))
+    };
+    let exif_ifd = u32_at(entry(usize::try_from(u32_at(4)?).ok()?, 0x8769)?.checked_add(8)?)?;
+    let e = entry(usize::try_from(exif_ifd).ok()?, 0xA001)?;
+    (u16_at(e.checked_add(2)?) == Some(3)).then(|| u16_at(e.checked_add(8)?)).flatten()
 }
 
 /// `true` if `bytes` start with the PSD/PSB signature.
@@ -255,7 +295,12 @@ pub fn export(doc: &Document, name_or_ext: &str, opts: &ExportOptions) -> Result
         return Ok(ExportResult { bytes: photocraft_format::save_to_bytes(doc, &previews)?, warnings: Vec::new() });
     }
     if ext == "psd" || ext == "psb" {
-        let o = PsdExportOptions { force_psb: opts.force_psb || ext == "psb", ..Default::default() };
+        let o = PsdExportOptions {
+            force_psb: opts.force_psb || ext == "psb",
+            blank_composite: opts.psd_blank_composite,
+            thumbnail: opts.psd_thumbnail,
+            ..Default::default()
+        };
         let (file, warnings) = document_to_psd_with(doc, &o);
         // Never write a header the reader would refuse (e.g. a zero-sized canvas).
         file.header.validate()?;

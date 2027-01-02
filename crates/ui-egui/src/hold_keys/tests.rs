@@ -341,3 +341,77 @@ fn release(h: &mut Harness<'static, PhotocraftApp>, x: f32, y: f32, m: Modifiers
     let p = screen(h, x, y);
     button(h, p, false, m);
 }
+
+/// Preferences › Tools › Enable Flick Panning (and a press stopping the glide).
+#[test]
+fn flick_panning_glides_slows_and_stops() {
+    for flick in [true, false] {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        app.run("prefs.set", json!({"path": "tools.enableFlickPanning", "value": flick})).unwrap();
+        app.sync_views();
+        app.ui.extras.rulers = false;
+        app.ui.tool = Tool::Hand;
+        let mut h = Harness::builder().with_size(vec2(1000.0, 700.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                let ctx = ui.ctx().clone();
+                if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    return;
+                }
+                egui::CentralPanel::default().show(ui, |ui| crate::canvas::document_area(app, ui));
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+        h.run_steps(4);
+        let v = &mut h.state_mut().ui.views[0];
+        (v.zoom, v.center, v.fit_pending) = (1.0, [400.0, 300.0], false);
+        h.run_steps(20);
+        let centre = |h: &Harness<'static, PhotocraftApp>| h.state().ui.views[0].center;
+        let throw = |h: &mut Harness<'static, PhotocraftApp>| {
+            let mut p = h.state().last_canvas_rect.center();
+            h.event(Event::PointerMoved(p));
+            h.run_steps(2);
+            button(h, p, true, Modifiers::NONE);
+            for _ in 0..8 {
+                p.x += 25.0;
+                h.event(Event::PointerMoved(p));
+                h.run_steps(1);
+            }
+            button(h, p, false, Modifiers::NONE);
+            p
+        };
+        let p = throw(&mut h);
+        let released = centre(&h);
+        h.run_steps(5);
+        let soon = centre(&h);
+        if !flick {
+            assert_eq!(soon, released, "flick off: the canvas stops with the hand");
+            continue;
+        }
+        assert!(soon[0] < released[0] - 20.0, "glides on in the drag's direction: {released:?} -> {soon:?}");
+        h.run_steps(5);
+        let later = centre(&h);
+        assert!(soon[0] - later[0] > 0.0 && soon[0] - later[0] < released[0] - soon[0], "slowing: {released:?} {soon:?} {later:?}");
+        h.run_steps(240);
+        let rest = centre(&h);
+        h.run_steps(5);
+        assert_eq!(centre(&h), rest, "comes to rest");
+        assert!(!h.ctx.has_requested_repaint(), "no repaint loop at rest");
+        // A click stops a glide at once.
+        throw(&mut h);
+        h.run_steps(3);
+        button(&mut h, p, true, Modifiers::NONE);
+        button(&mut h, p, false, Modifiers::NONE);
+        let stopped = centre(&h);
+        h.run_steps(5);
+        assert_eq!(centre(&h), stopped);
+        // So does a key.
+        throw(&mut h);
+        h.run_steps(3);
+        key(&mut h, Key::A, true, Modifiers::NONE);
+        let stopped = centre(&h);
+        h.run_steps(5);
+        assert_eq!(centre(&h), stopped);
+    }
+}

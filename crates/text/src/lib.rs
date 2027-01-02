@@ -30,6 +30,8 @@ pub mod render;
 pub mod spell;
 pub mod warp;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use photocraft_color::PixelFormat;
 use photocraft_doc::TextLayer;
 
@@ -44,6 +46,22 @@ pub use render::Rendered;
 pub struct TextEngine {
     pub fonts: FontDb,
     layouter: layout::Layouter,
+    /// This engine's own answer to [`missing_glyph_protection`] (`None`: the process-wide one).
+    pub glyph_protection: Option<bool>,
+}
+
+static GLYPH_PROTECTION: AtomicBool = AtomicBool::new(true);
+
+/// Preferences › Type › Enable Missing Glyph Protection, for every engine without its own
+/// [`TextEngine::glyph_protection`]. On (the default), characters the chosen font lacks are
+/// drawn with a fallback font; off, they show the chosen font's missing-glyph box. Layouts made
+/// before a change keep what they were made with.
+pub fn set_missing_glyph_protection(on: bool) {
+    GLYPH_PROTECTION.store(on, Ordering::Relaxed);
+}
+
+pub fn missing_glyph_protection() -> bool {
+    GLYPH_PROTECTION.load(Ordering::Relaxed)
 }
 
 impl Default for TextEngine {
@@ -55,17 +73,18 @@ impl Default for TextEngine {
 impl TextEngine {
     /// Bundled fonts only: deterministic output (tests, web).
     pub fn new() -> Self {
-        Self { fonts: FontDb::new(), layouter: layout::Layouter::new() }
+        Self { fonts: FontDb::new(), layouter: layout::Layouter::new(), glyph_protection: None }
     }
 
     /// Bundled plus installed system fonts (native desktop).
     pub fn with_system_fonts() -> Self {
-        Self { fonts: FontDb::with_system_fonts(), layouter: layout::Layouter::new() }
+        Self { fonts: FontDb::with_system_fonts(), layouter: layout::Layouter::new(), glyph_protection: None }
     }
 
     /// Lays out a text layer (text space: pixels, before `layer.transform`).
     pub fn layout(&mut self, layer: &TextLayer, dpi: f32) -> TextLayout {
-        self.layouter.layout(&mut self.fonts, layer, dpi)
+        let protect = self.glyph_protection.unwrap_or_else(missing_glyph_protection);
+        self.layouter.layout(&mut self.fonts, layer, dpi, protect)
     }
 
     /// Kerning (1/1000 em) between the character starting at byte `at` and the next one, as
@@ -146,6 +165,8 @@ pub fn shared() -> &'static std::sync::Mutex<TextEngine> {
     })
 }
 
+#[cfg(test)]
+mod test_font;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

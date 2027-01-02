@@ -163,6 +163,34 @@ fn rects_id() -> egui::Id {
     egui::Id::new("mask-thumb-rects")
 }
 
+/// The Layers panel action of a double-click on a layer-mask thumbnail.
+pub(crate) const DOUBLE_CLICK: &str = "ui.maskDoubleClick";
+
+/// Double-click on the layer-mask thumbnail of `layer`: Select and Mask on the mask (its pixels
+/// loaded as the selection, output back to the layer mask), or, with Preferences › Tools ›
+/// Double-Click Layer Mask Launches Select and Mask off, the mask's Properties.
+pub(crate) fn double_click(app: &mut PhotocraftApp, ctx: &egui::Context, layer: u64) {
+    if !app.session.prefs().tools.double_click_layer_mask_launches_select_and_mask {
+        app.ui.dock_tabs.properties = 0;
+        crate::dock::reveal(app, crate::dock::Group::Properties);
+        return;
+    }
+    let load = serde_json::json!({ "channel": "mask", "layer": layer, "operation": "new" });
+    let opened = app.run("select.loadSelection", load).and_then(|_| crate::menus::invoke(app, ctx, "select.selectAndMask", serde_json::json!({})));
+    match opened {
+        Ok(v) => {
+            let id = v.get("dialog").and_then(serde_json::Value::as_u64);
+            if let Some(d) = app.ui.dialogs.iter_mut().find(|d| Some(d.id) == id) {
+                d.fields.insert("output".into(), serde_json::json!("layerMask"));
+            }
+        }
+        Err(e) => {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+    }
+}
+
 /// The mask thumbnails and chains last drawn for layer `id` (for tests and automation).
 pub fn recorded(ctx: &egui::Context, id: u64) -> Option<Rects> {
     ctx.data(|d| d.get_temp::<std::collections::HashMap<u64, Rects>>(rects_id())).and_then(|m| m.get(&id).cloned())

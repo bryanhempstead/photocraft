@@ -10,14 +10,17 @@
 
 use std::sync::Arc;
 
+use photocraft_algo::FilterParams;
 use photocraft_algo::resample::{Resample, resize_surface, translate_surface};
-use photocraft_color::{ColorMode, PixelFormat};
+use photocraft_cms::{Builtin, Intent};
+use photocraft_color::{ColorMode, PixelFormat, SampleType};
 use photocraft_doc::{Affine, Document, Layer, LayerContent, LayerId, SmartObject, SmartSource};
 use photocraft_geom::Rect;
 use photocraft_raster::{Surface, from_rgba_into};
 use serde_json::{Value, json};
 
 use crate::commands::{CommandSpec, layer_param};
+use crate::prefs::{FileHandling, Preferences, RawColorSpace, RawDefaults, RawDepth, RawSharpen};
 use crate::{EngineError, Result, Session};
 
 // ---------- predicates ----------
@@ -188,12 +191,22 @@ pub(crate) struct SaveOpts {
     pub quality: Option<f64>,
     /// TIFF: keep the layers. Off unless a command's params ask (`"tiffLayers": true`).
     pub tiff_layers: bool,
+    /// PSD/PSB: Preferences › File Handling's compatibility and preview choices.
+    pub psd_blank_composite: bool,
+    pub psd_thumbnail: bool,
 }
 
 impl SaveOpts {
     /// `quality` and `tiffLayers` from a command's params.
     pub(crate) fn from_params(p: &Value) -> Self {
-        SaveOpts { quality: f64_param(p, "quality"), tiff_layers: p.get("tiffLayers").and_then(Value::as_bool).unwrap_or(false) }
+        SaveOpts { quality: f64_param(p, "quality"), tiff_layers: p.get("tiffLayers").and_then(Value::as_bool).unwrap_or(false), ..Default::default() }
+    }
+
+    /// With the File Handling preferences a save of the document itself follows.
+    pub(crate) fn with_file_prefs(mut self, f: &FileHandling) -> Self {
+        self.psd_blank_composite = f.psd_blank_composite();
+        self.psd_thumbnail = f.psd_thumbnail();
+        self
     }
 
     pub(crate) fn or_quality(mut self, q: f64) -> Self {
@@ -211,7 +224,12 @@ impl From<Option<f64>> for SaveOpts {
 /// Encodes `doc` for `path`'s extension.
 pub(crate) fn encode(doc: &Document, path: &str, save: impl Into<SaveOpts>) -> Result<(Vec<u8>, Vec<String>)> {
     let save = save.into();
-    let mut opts = photocraft_io::ExportOptions { tiff_layers: save.tiff_layers, ..Default::default() };
+    let mut opts = photocraft_io::ExportOptions {
+        tiff_layers: save.tiff_layers,
+        psd_blank_composite: save.psd_blank_composite,
+        psd_thumbnail: save.psd_thumbnail,
+        ..Default::default()
+    };
     if let Some(q) = save.quality {
         let q = (q.clamp(0.0, 12.0) / 12.0 * 99.0 + 1.0).round() as u8;
         opts.encode.jpeg_quality = q;
@@ -293,7 +311,8 @@ fn close_others(s: &mut Session, p: &Value) -> Result<Value> {
 fn revert(s: &mut Session) -> Result<Value> {
     let path = s.active().and_then(|d| d.path.clone()).ok_or(EngineError::Other("the document has never been saved".into()))?;
     let bytes = read_file(&path)?;
-    let fresh = import(&file_name(&path), &bytes)?;
+    let mut fresh = import(&file_name(&path), &bytes)?;
+    apply_open_prefs(s.prefs(), &file_name(&path), &bytes, &mut fresh);
     s.edit("Revert", |doc, active| {
         let (id, name) = (doc.id, doc.name.clone());
         *doc = fresh;
@@ -318,7 +337,7 @@ fn save_a_copy(s: &mut Session, p: &Value) -> Result<Value> {
         let px = flattened(&doc, fmt);
         doc.layers = vec![Layer::new("Background", LayerContent::Raster(px))];
     }
-    let warnings = save_doc(&doc, &path, SaveOpts::from_params(p))?;
+    let warnings = save_doc(&doc, &path, SaveOpts::from_params(p).with_file_prefs(&s.prefs().file_handling))?;
     Ok(json!({"path": path, "warnings": warnings}))
 }
 
@@ -328,8 +347,9 @@ pub fn open_bytes_as(s: &mut Session, name: &str, bytes: &[u8], as_ext: Option<&
         Some(ext) => format!("{}.{}", stem(name), ext.trim_start_matches('.')),
         None => name.to_string(),
     };
-    let r = photocraft_io::import(&decode_name, bytes).map_err(|e| EngineError::Other(format!("{decode_name}: {e}")))?;
+    let mut r = photocraft_io::import(&decode_name, bytes).map_err(|e| EngineError::Other(format!("{decode_name}: {e}")))?;
     let mut doc = r.document;
+    r.warnings.extend(apply_open_prefs(s.prefs(), name, bytes, &mut doc));
     let path = match template_name(s, name) {
         Some(untitled) => {
             doc.name = untitled;
@@ -353,14 +373,118 @@ fn open_as(s: &mut Session, p: &Value) -> Result<Value> {
     open_bytes_as(s, &path, &bytes, as_ext, Some(path.clone()))
 }
 
+// ---------- what opening does with the preferences ----------
+
+/// A camera raw that was really developed (not one that only opened as its 8-bit preview).
+fn is_developed_raw(bytes: &[u8], doc: &Document) -> bool {
+    doc.depth == SampleType::U16 && photocraft_io::raw::is_raw(bytes)
+}
+
+/// Do these Camera Raw Defaults change the developed pixels (beyond depth and resolution)?
+fn changes_development(d: &RawDefaults) -> bool {
+    d.color_space != RawColorSpace::ProPhoto || d.apply_auto_tone || d.sharpen_for != RawSharpen::None
+}
+
+/// Camera Raw Defaults' colour space, auto tone and output sharpening on a developed raw.
+fn develop_raw_pixels(d: &RawDefaults, doc: &mut Document) -> Result<()> {
+    let space = match d.color_space {
+        RawColorSpace::ProPhoto => None,
+        RawColorSpace::Srgb => Some(Builtin::Srgb),
+        RawColorSpace::AdobeRgb => Some(Builtin::AdobeRgbCompat),
+        RawColorSpace::DisplayP3 => Some(Builtin::DisplayP3),
+    };
+    if let Some(space) = space {
+        crate::color_cmds::convert_document(doc, space.profile(), Intent::RelativeColorimetric, true)?;
+    }
+    if d.apply_auto_tone {
+        // Image › Auto Tone itself, on a scratch session so the opened document has no history.
+        let mut scratch = Session::new();
+        scratch.add_document(doc.clone(), None);
+        scratch.execute("image.autoTone", json!({}))?;
+        if let Some(st) = scratch.active() {
+            doc.layers = st.doc.layers.clone();
+        }
+    }
+    // Output sharpening at Camera Raw's "Standard" amount (approximated with Unsharp Mask).
+    let sharpen = match d.sharpen_for {
+        RawSharpen::None => None,
+        RawSharpen::Screen => Some((50.0, 0.5)),
+        RawSharpen::Glossy => Some((70.0, 0.8)),
+        RawSharpen::Matte => Some((90.0, 1.0)),
+    };
+    if let Some((amount, radius)) = sharpen {
+        let bounds = doc.bounds();
+        for l in &mut doc.layers {
+            if let LayerContent::Raster(px) = &mut l.content {
+                *px = photocraft_algo::apply(px, &FilterParams::UnsharpMask { amount, radius, threshold: 0.0 }, bounds, bounds, None);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Camera Raw Defaults on a freshly developed raw (the defaults leave it as developed).
+fn open_raw(d: &RawDefaults, name: &str, bytes: &[u8], doc: &mut Document) -> Result<()> {
+    develop_raw_pixels(d, doc)?;
+    if d.bit_depth == RawDepth::Eight {
+        crate::image_cmds::convert_layers_depth(&mut doc.layers, SampleType::U8);
+        doc.depth = SampleType::U8;
+    }
+    if d.resolution.is_finite() {
+        doc.resolution_dpi = d.resolution.clamp(1.0, 10_000.0) as f32;
+    }
+    if d.open_as_smart_object
+        && let Some(px) = doc.layers.first().and_then(Layer::surface).cloned()
+    {
+        let source = if changes_development(d) {
+            SmartSource::Embedded { file_name: format!("{}.pcraft", stem(name)), bytes: Arc::new(crate::smart_cmds::encode_source(doc)?) }
+        } else {
+            SmartSource::Embedded { file_name: file_name(name), bytes: Arc::new(bytes.to_vec()) }
+        };
+        let so = SmartObject::new(source, Affine { m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }, Some(px));
+        doc.layers = vec![Layer::new(stem(name), LayerContent::Smart(so))];
+    }
+    Ok(())
+}
+
+/// The preferences that change what an opened file becomes: Camera Raw Defaults, and File
+/// Handling › Ignore EXIF Profile Tag (off: a picture without a profile whose EXIF says sRGB is
+/// tagged sRGB, as in Photoshop). Applied to the decoded document before the Color Settings
+/// policies. Returns notes for the user; it never fails the open.
+pub fn apply_open_prefs(prefs: &Preferences, name: &str, bytes: &[u8], doc: &mut Document) -> Vec<String> {
+    if photocraft_io::raw::is_raw(bytes) {
+        if is_developed_raw(bytes, doc)
+            && let Err(e) = open_raw(&prefs.raw_defaults, name, bytes, doc)
+        {
+            return vec![format!("Camera Raw Defaults could not be applied: {e}")];
+        }
+        return Vec::new();
+    }
+    let untagged = doc.icc_profile.is_none() && doc.mode == ColorMode::Rgb && doc.depth != SampleType::F32;
+    if untagged
+        && !prefs.file_handling.ignore_exif_profile_tag
+        && !photocraft_io::is_psd(bytes)
+        && !photocraft_format::is_pcraft(bytes)
+        && doc.metadata.exif.as_deref().and_then(|e| photocraft_io::exif_color_space(e)) == Some(1)
+    {
+        doc.icc_profile = Some(Builtin::Srgb.profile().to_bytes());
+    }
+    Vec::new()
+}
+
 // ---------- place ----------
 
 /// History label of an embedded place.
 pub const PLACE_EMBEDDED: &str = "Place Embedded";
 
 /// Place a file's bytes as a smart object layer, centred and (when larger than the canvas)
-/// scaled down to fit, like Photoshop's Place with "Resize Image During Place". `linked` makes it
-/// a linked smart object that refers to that path instead of embedding the bytes.
+/// scaled down to fit, like Photoshop's Place. `linked` makes it a linked smart object that refers
+/// to that path instead of embedding the bytes.
+///
+/// Preferences › General: with "Resize Image During Place" off a larger image keeps its 100% size
+/// (the `fit` and `scale` params win); with "Always Create Smart Objects When Placing" off an
+/// embedded place makes an ordinary pixel layer (`deselect` then drops the selection, so a Free
+/// Transform that follows takes the whole layer).
 pub fn place_bytes(s: &mut Session, name: &str, bytes: Vec<u8>, linked: Option<String>, p: &Value) -> Result<Value> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
     // With artboards, the board being worked on takes the canvas' place.
@@ -369,11 +493,23 @@ pub fn place_bytes(s: &mut Session, name: &str, bytes: Vec<u8>, linked: Option<S
     let middle = (f64::from(area.x0) + cw / 2.0, f64::from(area.y0) + ch / 2.0);
     let before = d.doc.clone();
     let fmt = d.doc.pixel_format();
-    let src = import(name, &bytes)?;
+    let general = s.prefs().general.clone();
+    // A Clothing Mock-Up is its own smart object: flattened, its settings would be lost.
+    let smart = linked.is_some() || general.always_create_smart_objects_when_placing || crate::clothing_cmds::Mockup::read(&bytes).is_some();
+    let mut src = import(name, &bytes)?;
+    // A placed camera raw takes Camera Raw Defaults' colour, tone and sharpening. A smart object
+    // of the raw file would re-render without them, so it then holds the developed picture.
+    let mut developed = None;
+    if is_developed_raw(&bytes, &src) && changes_development(&s.prefs().raw_defaults) {
+        develop_raw_pixels(&s.prefs().raw_defaults, &mut src)?;
+        if smart && linked.is_none() {
+            developed = Some(crate::smart_cmds::encode_source(&src)?);
+        }
+    }
     let (w, h) = (src.size.width as f64, src.size.height as f64);
     let scale = match f64_param(p, "scale") {
         Some(k) => (k / 100.0).max(1e-4),
-        None if p.get("fit").and_then(Value::as_bool) != Some(false) && (w > cw || h > ch) => (cw / w).min(ch / h),
+        None if p.get("fit").and_then(Value::as_bool).unwrap_or(general.resize_image_during_place) && (w > cw || h > ch) => (cw / w).min(ch / h),
         None => 1.0,
     };
     let center = match p.get("center").and_then(Value::as_array) {
@@ -388,13 +524,21 @@ pub fn place_bytes(s: &mut Session, name: &str, bytes: Vec<u8>, linked: Option<S
     let px = translate_surface(&px, dx as i32, dy as i32);
     let source = match linked {
         Some(path) => SmartSource::Linked { path },
-        None => SmartSource::Embedded { file_name: file_name(name), bytes: Arc::new(bytes) },
+        None => match developed {
+            Some(developed) => SmartSource::Embedded { file_name: format!("{}.pcraft", stem(name)), bytes: Arc::new(developed) },
+            None => SmartSource::Embedded { file_name: file_name(name), bytes: Arc::new(bytes) },
+        },
     };
-    let so = SmartObject::new(source, Affine { m: [scale, 0.0, 0.0, scale, dx, dy] }, Some(px));
+    let label = if matches!(source, SmartSource::Linked { .. }) { "Place Linked" } else { PLACE_EMBEDDED };
+    let content =
+        if smart { LayerContent::Smart(SmartObject::new(source, Affine { m: [scale, 0.0, 0.0, scale, dx, dy] }, Some(px))) } else { LayerContent::Raster(px) };
+    let deselect = !smart && p.get("deselect").and_then(Value::as_bool) == Some(true);
     let layer_name = stem(name);
-    let label = if matches!(so.source, SmartSource::Linked { .. }) { "Place Linked" } else { PLACE_EMBEDDED };
     let id = s.edit(label, |doc, active| {
-        let id = doc.insert_above(*active, Layer::new(layer_name, LayerContent::Smart(so)));
+        if deselect {
+            doc.selection = None;
+        }
+        let id = doc.insert_above(*active, Layer::new(layer_name, content));
         crate::nest::auto_nest(&before, doc, &[id]);
         *active = Some(id);
         Ok(id)
@@ -779,7 +923,9 @@ fn load_files_into_stack(s: &mut Session, p: &Value) -> Result<Value> {
     let mut docs = Vec::new();
     for path in &paths {
         let bytes = read_file(path)?;
-        docs.push((file_name(path), import(&file_name(path), &bytes)?));
+        let mut doc = import(&file_name(path), &bytes)?;
+        apply_open_prefs(s.prefs(), &file_name(path), &bytes, &mut doc);
+        docs.push((file_name(path), doc));
     }
     let first = &docs[0].1;
     let w = docs.iter().map(|(_, d)| d.size.width).max().unwrap_or(1);
@@ -893,7 +1039,7 @@ fn flatten_all_masks(s: &mut Session) -> Result<Value> {
 fn layers_to_files(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export.layersToFiles";
     let dir = str_param(p, "dir", cmd).or_else(|_| str_param(p, "output", cmd))?.to_string();
-    let format = p.get("format").and_then(Value::as_str).unwrap_or("png").trim_start_matches('.').to_ascii_lowercase();
+    let format = s.prefs().file_handling.cased_extension(p.get("format").and_then(Value::as_str).unwrap_or("png").trim_start_matches('.'));
     let visible_only = p.get("visibleOnly").and_then(Value::as_bool).unwrap_or(true);
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let prefix = p.get("prefix").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| stem(&d.doc.name));

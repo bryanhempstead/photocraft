@@ -226,6 +226,34 @@ impl FontDb {
             .collect()
     }
 
+    /// The name the family's own `name` table gives it in the language of `locale` (a BCP 47 tag
+    /// such as `ja-JP`), when that differs from `family`. `None` for English, which is `family`.
+    pub fn localized_family(&mut self, family: &str, locale: &str) -> Option<String> {
+        let language = locale.split(['-', '_', '.']).next()?.to_ascii_lowercase();
+        if language.is_empty() || language == "en" {
+            return None;
+        }
+        let traditional = |tag: &str| tag.split(['-', '_', '.']).any(|p| matches!(p, "Hant" | "TW" | "HK" | "MO"));
+        let info = self.fcx.collection.family_by_name(family)?;
+        let font = info.default_font().or_else(|| info.fonts().first())?;
+        let blob = font.load(Some(&mut self.fcx.source_cache))?;
+        let fr = skrifa::FontRef::from_index(blob.as_ref(), font.index()).ok()?;
+        // The typographic name covers the whole family where the plain one names a single face.
+        [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]
+            .into_iter()
+            .find_map(|id| {
+                fr.localized_strings(id)
+                    .find(|s| {
+                        s.language().is_some_and(|tag| {
+                            tag.split('-').next().is_some_and(|l| l.eq_ignore_ascii_case(&language))
+                                && (language != "zh" || traditional(tag) == traditional(locale))
+                        })
+                    })
+                    .map(|s| s.to_string())
+            })
+            .filter(|name| !name.is_empty() && name != family)
+    }
+
     /// Finds a face by PostScript name (as stored in PSD files): exact match by reading the
     /// `name` table of candidate faces, else a heuristic split (`Arial-BoldMT` → Arial, 700).
     pub fn resolve_postscript(&mut self, ps: &str) -> ResolvedFont {

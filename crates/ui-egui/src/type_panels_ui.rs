@@ -393,7 +393,7 @@ fn options_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, paragraph: bool, s
             ui.add_enabled_ui(on, |ui| match kind {
                 "font" => {
                     let mut f = v.as_str().unwrap_or("").to_string();
-                    if family_picker(ui, &format!("style-font-{paragraph}-{id}"), &mut f) {
+                    if family_picker(app, ui, &format!("style-font-{paragraph}-{id}"), &mut f) {
                         set = Some(json!({ panel: f }));
                     }
                 }
@@ -401,10 +401,13 @@ fn options_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, paragraph: bool, s
                     let auto = kind == "leading" && v.is_null();
                     let mut x = v.as_f64().unwrap_or(0.0) as f32;
                     let range = if kind == "num" { -1000.0..=10000.0 } else { -1296.0..=1296.0 };
-                    let unit = if kind == "num" { "" } else { " pt" };
                     if auto {
                         ui.label(RichText::new(tl!("Auto")).color(t.text_dim).size(11.5));
-                    } else if crate::widgets::value_field(ui, &mut x, range, unit, 70.0).changed() {
+                    } else if kind == "num" {
+                        if crate::widgets::value_field(ui, &mut x, range, "", 70.0).changed() {
+                            set = Some(json!({ key: x }));
+                        }
+                    } else if crate::type_tool::type_field(app, ui, &mut x, range, 70.0) {
                         set = Some(json!({ key: x }));
                     }
                 }
@@ -461,7 +464,7 @@ fn options_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, paragraph: bool, s
                     }
                     "pt" => {
                         let mut x = v.as_f64().unwrap_or(0.0) as f32;
-                        if crate::widgets::value_field(ui, &mut x, -1296.0..=1296.0, " pt", 70.0).changed() {
+                        if crate::type_tool::type_field(app, ui, &mut x, -1296.0..=1296.0, 70.0) {
                             set = Some(json!({ key: x }));
                         }
                     }
@@ -496,26 +499,19 @@ fn options_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, paragraph: bool, s
 }
 
 /// Searchable family combo box.
-fn family_picker(ui: &mut egui::Ui, salt: &str, current: &mut String) -> bool {
-    let mut changed = false;
-    let search_id = egui::Id::new(("family-search", salt));
+fn family_picker(app: &mut PhotocraftApp, ui: &mut egui::Ui, salt: &str, current: &mut String) -> bool {
+    let mut picked = None;
     let shown = if current.is_empty() { photocraft_text::fonts::DEFAULT_FAMILY.to_string() } else { current.clone() };
-    egui::ComboBox::from_id_salt(salt).selected_text(shown.clone()).width(140.0).height(360.0).icon(crate::widgets::chevron_icon).show_ui(ui, |ui| {
-        let mut q: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
-        let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tl!("Search fonts")).desired_width(180.0));
-        if !r.has_focus() && q.is_empty() {
-            r.request_focus();
-        }
-        ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
-        let ql = q.to_lowercase();
-        for f in crate::type_tool::families().iter().filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql)) {
-            if ui.selectable_label(*f == shown, f).clicked() {
-                *current = f.clone();
-                changed = true;
-                ui.data_mut(|d| d.remove::<String>(search_id));
-            }
-        }
-    });
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(crate::type_tool::shown_family(app, &shown, photocraft_text::cjk::ui_locale()))
+        .width(140.0)
+        .height(360.0)
+        .icon(crate::widgets::chevron_icon)
+        .show_ui(ui, |ui| picked = crate::type_tool::font_list(app, ui, salt, &shown, crate::type_tool::families()));
+    let changed = picked.is_some();
+    if let Some(f) = picked {
+        *current = f;
+    }
     changed
 }
 
@@ -603,7 +599,7 @@ pub fn glyphs_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     // Font family + style.
     ui.horizontal(|ui| {
         let mut f = family.clone();
-        if family_picker(ui, "glyph-family", &mut f) {
+        if family_picker(app, ui, "glyph-family", &mut f) {
             app.ui.type_panels.glyph_family = f;
             app.ui.type_panels.glyph_style = tl!("Regular").into();
         }

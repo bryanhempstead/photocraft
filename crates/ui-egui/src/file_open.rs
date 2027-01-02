@@ -189,7 +189,10 @@ impl PhotocraftApp {
         while self.ui.transform.is_none() {
             let Some(f) = self.drop_places.pop_front() else { return };
             let placed = if f.path().is_absolute() {
-                self.run("file.placeEmbedded", serde_json::json!({"path": f.path().to_string_lossy(), "view": crate::menus::visible_rect(self)}))
+                self.run(
+                    "file.placeEmbedded",
+                    serde_json::json!({"path": f.path().to_string_lossy(), "view": crate::menus::visible_rect(self), "deselect": true}),
+                )
             } else {
                 crate::read_dropped(&*f).and_then(|bytes| self.place_bytes(&dropped_name(&f), bytes, None))
             };
@@ -204,10 +207,11 @@ impl PhotocraftApp {
         }
     }
 
-    /// Place a file's bytes as a smart object layer (File › Place; `linked`: Place Linked, to that
-    /// path), for files that weren't read from a path the command can read.
+    /// Place a file's bytes as a layer (File › Place; `linked`: Place Linked, to that path), for
+    /// files that weren't read from a path the command can read. A smart object unless
+    /// Preferences › General says otherwise.
     pub(crate) fn place_bytes(&mut self, name: &str, bytes: Vec<u8>, linked: Option<String>) -> Result<serde_json::Value, String> {
-        let p = serde_json::json!({"view": crate::menus::visible_rect(self)});
+        let p = serde_json::json!({"view": crate::menus::visible_rect(self), "deselect": true});
         let r = photocraft_engine::file_cmds::place_bytes(&mut self.session, name, bytes, linked, &p).map_err(|e| e.to_string());
         self.sync_views();
         r

@@ -319,6 +319,9 @@ fn write_prefs(app: &mut PhotocraftApp, ours: &Value) -> Result<(), String> {
     let stored = app.services.load_prefs.as_mut().and_then(|load| load()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let text = match (stored, &app.prefs_rt.saved_value) {
         (Some(mut theirs @ Value::Object(_)), Some(base)) => {
+            // The stored file may be older than this build; bring it up to date before
+            // our changes go over it, or a value chosen now would be migrated away.
+            photocraft_engine::prefs::migrate(&mut theirs);
             merge_changes(base, ours, &mut theirs);
             serde_json::to_string_pretty(&theirs)
         }
@@ -786,6 +789,17 @@ fn humanize(key: &str) -> String {
     if key == "webpQuality" {
         return "Quality".into();
     }
+    // Numbers say what they are measured in.
+    match key {
+        "columnWidth" => return "Column width (points)".into(),
+        "gutter" => return "Gutter (points)".into(),
+        "printResolution" => return "Print resolution (ppi)".into(),
+        "screenResolution" => return "Screen resolution (ppi)".into(),
+        "resolution" => return "Resolution (ppi)".into(),
+        "maximizePsdCompatibility" => return "Maximize PSD compatibility".into(),
+        "ignoreExifProfileTag" => return "Ignore EXIF profile tag".into(),
+        _ => {}
+    }
     let mut s = String::new();
     for (i, ch) in key.chars().enumerate() {
         if i == 0 {
@@ -797,7 +811,14 @@ fn humanize(key: &str) -> String {
             s.push(ch);
         }
     }
-    s.replace("Psd", "PSD").replace("Gpu", "GPU").replace("Ui ", "UI ").replace("Mb", "(MB)").replace("Exif", "EXIF").replace("Hud", "HUD")
+    s.replace("english", "English")
+        .replace(" esc ", " ESC ")
+        .replace("Psd", "PSD")
+        .replace("Gpu", "GPU")
+        .replace("Ui ", "UI ")
+        .replace("Mb", "(MB)")
+        .replace("Exif", "EXIF")
+        .replace("Hud", "HUD")
 }
 
 fn choice_label(v: &str) -> String {
@@ -814,6 +835,10 @@ fn choice_label(v: &str) -> String {
         "metal" => "Metal".into(),
         "gl" => "OpenGL".into(),
         "cpu" => "CPU (no GPU acceleration)".into(),
+        "srgb" => "sRGB".into(),
+        "adobeRgb" => "Adobe RGB (1998)".into(),
+        "proPhoto" => "ProPhoto RGB".into(),
+        "displayP3" => "Display P3".into(),
         v => humanize(v),
     }
 }
@@ -1624,6 +1649,22 @@ mod tests {
         serde_json::from_str(store.lock().unwrap().as_deref().unwrap_or("null")).unwrap()
     }
 
+    /// Camera Raw Defaults saved before anything read them move once (the three-way merge keeps
+    /// stored values, so the stored document has to move too); a later choice survives.
+    #[test]
+    fn an_old_saved_raw_default_moves_once_and_a_chosen_one_survives_a_restart() {
+        let old = json!({"version": 1, "rawDefaults": {"colorSpace": "adobeRgb", "resolution": 300.0}}).to_string();
+        let (mut app, store) = app_with_saved(Some(old));
+        app.run("prefs.set", json!({"values": {"general.beepWhenDone": true}})).unwrap();
+        save_preferences(&mut app).unwrap();
+        assert_eq!((stored(&store)["version"].as_u64(), stored(&store)["rawDefaults"]["colorSpace"].as_str()), (Some(2), Some("proPhoto")));
+        app.run("prefs.set", json!({"values": {"rawDefaults.colorSpace": "adobeRgb"}})).unwrap();
+        save_preferences(&mut app).unwrap();
+        assert_eq!(stored(&store)["rawDefaults"]["colorSpace"], "adobeRgb");
+        let again = app_on(&store, Arc::default());
+        assert_eq!(again.session.prefs().to_json()["rawDefaults"]["colorSpace"], "adobeRgb");
+    }
+
     #[test]
     fn merge_keeps_changes_made_elsewhere() {
         let base = json!({"a": {"x": 1, "y": 1}, "list": [1], "gone": 1, "kept": 1});
@@ -1853,21 +1894,22 @@ mod tests {
         let values = prefs::Preferences::default().to_json();
         assert!(has_visible_fields(&values, "general"));
         assert!(has_visible_fields(&values, "fileHandling"));
+        assert!(has_visible_fields(&values, "enhancedControls"));
         // Every setting of these sections is still unimplemented.
-        for section in ["type", "enhancedControls", "rawDefaults", "integrations", "scratchDisks"] {
+        for section in ["integrations", "scratchDisks"] {
             assert!(!has_visible_fields(&values, section), "{section}");
         }
-        assert!(prefs::is_hidden("rawDefaults.applyAutoTone"));
+        assert!(prefs::is_hidden("fileHandling.saveInBackground"));
         assert!(!prefs::is_hidden("general.autoShowHomeScreen"));
         assert!(!prefs::is_hidden("interface.uiScale"));
         assert!(!prefs::is_hidden("interface.uiFontSize"));
         // Hidden values still round-trip through the dialog untouched.
         let (mut app, _) = app_with_store();
-        app.run("prefs.set", json!({"values": {"type.smartQuotes": false}})).unwrap();
+        app.run("prefs.set", json!({"values": {"type.textEngine": "modern"}})).unwrap();
         let id = open_preferences(&mut app, "type");
         let fields = app.ui.dialogs.iter().find(|d| d.id == id).map(|d| d.fields.clone()).unwrap();
         confirm(&mut app, &fields).unwrap();
-        assert!(!app.session.prefs().type_.smart_quotes);
+        assert_eq!(app.session.prefs().type_.text_engine, prefs::TextEngine::Modern);
     }
 
     #[test]

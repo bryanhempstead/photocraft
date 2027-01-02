@@ -572,6 +572,14 @@ pub fn flyout(app: &mut PhotocraftApp, ctx: &egui::Context, rail: Rect, body: Bo
             app.ui.dock.flyout = Some((g, 0));
         }
     });
+    // Preferences › Workspace › Auto-Collapse Iconic Panels: a press anywhere else closes it
+    // (the rail's own icons switch panels; menus and popups opened from it stay usable).
+    if app.session.prefs().workspace.auto_collapse_icon_panels && !close {
+        let flyout = ctx.memory(|m| m.area_rect(id));
+        let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+        let on_popup = pressed.and_then(|p| ctx.layer_id_at(p)).is_some_and(|l| l.order == egui::Order::Foreground);
+        close = pressed.is_some_and(|p| !on_popup && !rail.contains(p) && flyout.is_some_and(|r| !r.contains(p)));
+    }
     if close {
         app.ui.dock.flyout = None;
     }

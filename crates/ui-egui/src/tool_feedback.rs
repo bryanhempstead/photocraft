@@ -116,6 +116,54 @@ pub fn draw_badge(painter: &egui::Painter, p: Pos2, b: Badge, centred: bool) {
     }
 }
 
+/// Preferences › Tools › Show Transformation Values: the readout beside the pointer while
+/// moving, transforming or drawing a marquee or shape.
+pub fn shows_values(app: &PhotocraftApp) -> bool {
+    app.session.prefs().tools.show_transformation_values
+}
+
+/// A document-pixel length in the ruler unit, e.g. "120 px" or "2.50 in" (`vertical` picks the
+/// side percent is measured against).
+pub fn length(app: &PhotocraftApp, px: f64, vertical: bool) -> String {
+    let units = &app.session.prefs().units_and_rulers;
+    let (dpi, extent) =
+        app.session.active().map_or((72.0, 1.0), |s| (s.doc.resolution_dpi, f64::from(if vertical { s.doc.size.height } else { s.doc.size.width })));
+    format!("{} {}", units.format(px, f64::from(dpi), extent), units.rulers.suffix())
+}
+
+/// Beside the pointer while a Move drag, a marquee or a shape is under way: how far, or how big.
+pub fn drag_values(app: &PhotocraftApp, ctx: &egui::Context, cursor: Pos2, d: &crate::canvas::Drag) {
+    if !shows_values(app) {
+        return;
+    }
+    let last = d.points.last().map_or(d.start, |p| [p[0], p[1]]);
+    let (dx, dy) = (last[0] - d.start[0], last[1] - d.start[1]);
+    let show = |id: &str, labels: [&str; 2], values: [String; 2]| crate::canvas::draw_readout(ctx, id, cursor, labels, values);
+    if d.sel_move.is_some() || (d.tool == Tool::Move && !d.pick_box) {
+        show("move-readout", ["ΔX:", "ΔY:"], [length(app, dx.round(), false), length(app, dy.round(), true)]);
+    } else if matches!(d.tool, Tool::RectMarquee | Tool::EllipseMarquee) {
+        let (a, b) = crate::canvas::marquee_corners(&app.ui.tool_options, d, last);
+        let r = crate::canvas::marquee_px(a, b);
+        show("marquee-readout", ["W:", "H:"], [length(app, r[2] - r[0], false), length(app, r[3] - r[1], true)]);
+    } else if d.tool == Tool::Line {
+        let mut angle = (-dy).atan2(dx).to_degrees();
+        if d.live.shift {
+            angle = (angle / 45.0).round() * 45.0;
+        }
+        show("shape-readout", ["L:", "A:"], [length(app, dx.hypot(dy).round(), false), format!("{:.1}°", angle + 0.0)]);
+    } else if crate::vector_ui::is_shape_tool(d.tool) {
+        // As `vector_ui` builds the shape: ⇧ squares it, ⌥ draws from the centre.
+        let (mut w, mut h) = (dx.abs(), dy.abs());
+        if d.live.shift {
+            (w, h) = (w.max(h), w.max(h));
+        }
+        if d.live.alt {
+            (w, h) = (w * 2.0, h * 2.0);
+        }
+        show("shape-readout", ["W:", "H:"], [length(app, w.round(), false), length(app, h.round(), true)]);
+    }
+}
+
 /// Dash length of the marching ants, in screen points.
 pub const DASH: f32 = 4.0;
 
@@ -262,5 +310,89 @@ mod tests {
         // Ellipses close smoothly.
         let e = ellipse_points(egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0)));
         assert!(e.len() >= 16 && e.iter().all(|p| p.x >= -0.01 && p.x <= 100.01 && p.y >= -0.01 && p.y <= 50.01));
+    }
+}
+
+#[cfg(test)]
+mod readout_tests {
+    use egui::{Event, PointerButton, Pos2, vec2};
+    use egui_kittest::Harness;
+    use serde_json::json;
+
+    use super::*;
+
+    fn harness(tool: Tool, show: bool) -> Harness<'static, PhotocraftApp> {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("layer.new.layer", json!({})).unwrap();
+        app.run("edit.fill", json!({"color": "#336699"})).unwrap();
+        app.run("prefs.set", json!({"path": "tools.showTransformationValues", "value": show})).unwrap();
+        app.sync_views();
+        app.ui.extras.rulers = false;
+        app.ui.tool = tool;
+        let mut h = Harness::builder().with_size(vec2(1000.0, 700.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                let ctx = ui.ctx().clone();
+                if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    return;
+                }
+                egui::CentralPanel::default().show(ui, |ui| crate::canvas::document_area(app, ui));
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+        h.run_steps(4);
+        h
+    }
+
+    fn drag(h: &mut Harness<'static, PhotocraftApp>, from: Pos2, by: egui::Vec2) {
+        h.event(Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.run_steps(1);
+        for i in 1..=4 {
+            h.event(Event::PointerMoved(from + by * (i as f32 / 4.0)));
+            h.run_steps(1);
+        }
+    }
+
+    fn readout(h: &Harness<'static, PhotocraftApp>, id: &str) -> bool {
+        h.ctx.memory(|m| m.area_rect(egui::Id::new(id))).is_some()
+    }
+
+    #[test]
+    fn show_transformation_values_preference_hides_every_readout() {
+        for show in [true, false] {
+            for (tool, id) in
+                [(Tool::RectMarquee, "marquee-readout"), (Tool::Rectangle, "shape-readout"), (Tool::Line, "shape-readout"), (Tool::Move, "move-readout")]
+            {
+                let mut h = harness(tool, show);
+                let c = h.state().last_canvas_rect.center();
+                drag(&mut h, c - vec2(40.0, 30.0), vec2(60.0, 40.0));
+                assert!(h.state().drag.is_some(), "{tool:?}");
+                assert_eq!(readout(&h, id), show, "{tool:?} show {show}");
+            }
+            // Free Transform: dragging a corner of the box.
+            let mut h = harness(Tool::Move, show);
+            let ctx = h.ctx.clone();
+            crate::transform_tool::begin(h.state_mut(), &ctx).unwrap();
+            h.run_steps(3);
+            let app = h.state();
+            let v = &app.ui.views[0];
+            let q = app.ui.transform.as_ref().unwrap().quad[2];
+            let xf = crate::canvas::ViewXform { rect: app.last_canvas_rect, zoom: v.zoom, center: v.center, flip: false };
+            let corner = xf.to_screen(q[0] as f32, q[1] as f32);
+            drag(&mut h, corner, vec2(30.0, 20.0));
+            assert_eq!(readout(&h, "transform-readout"), show, "transform, show {show}");
+        }
+    }
+
+    #[test]
+    fn lengths_are_written_in_the_ruler_unit() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300, "resolution": 100})).unwrap();
+        assert_eq!(length(&app, 250.0, false), "250 px");
+        app.run("prefs.set", json!({"path": "unitsAndRulers.rulers", "value": "inches"})).unwrap();
+        assert_eq!(length(&app, 250.0, false), "2.50 in");
     }
 }
