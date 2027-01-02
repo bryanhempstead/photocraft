@@ -7,7 +7,13 @@ and the Adobe colour data on his Mac are allowed at runtime, nothing Adobe commi
 Commit on `main`; `origin` = github.com/bryanhempstead/photocraft (his fork), `upstream` = storytold.
 
 ## Open
-- [ ] (claude, 2026-12-30) **Install: waits for Bryan's yes.** Signed build with everything below: `target/macos-package/PhotoCraft.app`.
+- [x] (claude, 2027-01-01) **One PhotoCraft only (Bryan asked).** /Applications is b9e34b9aa = main; all branches are merged. The old `.app` copies in
+  `target/previous-app` and `target/macos-package` showed up in his Open With menu, so they went to the Trash (`PhotoCraft-old-copies-2027-01-01`).
+  The one rollback is `target/previous-app/PhotoCraft-dec30.zip`. **From now on keep rollbacks as `.zip`, never `.app`, and trash the package's
+  `.app` copies (also in `dmg/`) after installing.** Checked: full test run (four GPU tests lost the device under load, pass alone), his documents
+  open, PSD/TIFF/PNG/JPG conversion, Clothing Mock-Up and Shape Pattern by hand. `docs/scorecard.md` regenerated (it was stale and failed a test).
+- [x] (claude, 2026-12-30) **Installed b9e34b9aa in /Applications** on Bryan's yes: Shape Pattern, Text Shape, Clothing Mock-Up, Photoshop fixes. Previous app: `target/previous-app/PhotoCraft-dec30.app`.
+- [x] (claude, 2026-12-30) **Install: done, see above.** Signed build with everything below: `target/macos-package/PhotoCraft.app`.
   Move the old app to `target/previous-app` first.
 - [x] (claude, 2026-12-30) **The four items tried by hand in the built app, and fixed.** Mock-up: artwork reaches a panel once (`mesh::slides`
   asks which places the art covers), frame and handles on the garment too (`render::lie`), cuts and joins no longer wiped by the settings'
