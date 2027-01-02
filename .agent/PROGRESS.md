@@ -7,6 +7,30 @@ and the Adobe colour data on his Mac are allowed at runtime, nothing Adobe commi
 Commit on `main`; `origin` = github.com/bryanhempstead/photocraft (his fork), `upstream` = storytold.
 
 ## Open
+- [ ] **Install the new build once Bryan says yes** (asked in needs.you): `target/macos-package/PhotoCraft-new.zip` (97313bd23, signed, checked).
+  He quits PhotoCraft himself first. Zip the installed app into `target/previous-app` before replacing it, and leave no extra `.app` behind.
+- [ ] **Text Shape: try it by hand** (left from 2027-01-02: a scheduled run can't be given screen access). In a throwaway document: text on a
+  line, a bend, inside a shape, inflate; close without saving. So far only command-line renders (looked at) and the four pointer UI tests passed.
+  Same for the new preferences below: tests and offscreen pictures only, nothing tried in the running app, on a trackpad or on a touch screen.
+- [ ] **Preferences that need Bryan's decision.** `plug_ins.generator_enabled`: Image Assets works today but the stored value is off, so obeying
+  it would switch it off. `integrations.allow_agent_control`, `integrations.control_port`, `plug_ins.allow_scripts_to_connect`: they open the app
+  to outside control, untouched on purpose.
+- [x] (claude, 2027-01-02) **43 preferences that did nothing now work** (not installed; installing needs Bryan's yes). 14 of 141 are left: the four
+  above and these, still hidden in the dialog (`HIDDEN_UNTIL_IMPLEMENTED`) where they can't work here:
+  `general.zoom_resizes_windows`, `workspace.open_documents_as_tabs`, `workspace.enable_floating_document_window_docking` (no real floating
+  document windows); `enhanced_controls.rotate_view_with_trackpad` (the canvas can't rotate its view); `performance.cache_levels` (capping the
+  mip chain would change pictures zoomed far out); `scratch_disks.disks` (nothing spills to disk); `plug_ins.show_extension_panels` (there are
+  none); `type.text_engine` (one engine does all scripts); `general.color_picker` (needs a bridge to the macOS color panel);
+  `file_handling.save_in_background` (close, quit, revert and every writer would have to wait for it, or a failed save loses the document).
+  New at the default settings: zoom glides, a Hand throw keeps gliding, fast drags on number fields go faster, double-click on a layer mask
+  loads it as the selection and opens Select and Mask, touching a side edge in Full Screen shows its panels, PSDs carry a thumbnail, an untagged
+  photo whose EXIF says sRGB is tagged sRGB. Raw defaults that nobody could see moved once (`prefs::migrate`, version 2) to what opening
+  already did, so raws look the same. Fixed on the way: closing with Save on a layered TIFF closed it unsaved.
+  Limits: CLI and automation don't load saved preferences; the web export lacks the two PSD choices; Quick Export, artboard export, Image
+  Processor and Generate Assets ignore the extension case; raw output sharpening is an approximation; not checked: the beep by ear, a
+  "compatibility: never" PSD in Photoshop.
+  Code: `engine/file_cmds.rs::apply_open_prefs`, `ui-egui/{psd_options_ui,zoom_tool,hold_keys,type_tool,workspace_ui}.rs`.
+  Tests: `engine/tests/{file_prefs,type_prefs}.rs`, `ui-egui/tests/legacy_compositing.rs`, and next to the UI code.
 - [x] (claude, 2027-01-01) **One PhotoCraft only (Bryan asked).** /Applications is b9e34b9aa = main; all branches are merged. The old `.app` copies in
   `target/previous-app` and `target/macos-package` showed up in his Open With menu, so they went to the Trash (`PhotoCraft-old-copies-2027-01-01`).
   The one rollback is `target/previous-app/PhotoCraft-dec30.zip`. **From now on keep rollbacks as `.zip`, never `.app`, and trash the package's
