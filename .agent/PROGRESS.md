@@ -7,15 +7,14 @@ and the Adobe colour data on his Mac are allowed at runtime, nothing Adobe commi
 Commit on `main`; `origin` = github.com/bryanhempstead/photocraft (his fork), `upstream` = storytold.
 
 ## Open
-- [ ] **Install the new build once Bryan says yes** (asked in needs.you): `target/macos-package/PhotoCraft-new.zip` (97313bd23, signed, checked).
-  He quits PhotoCraft himself first. Zip the installed app into `target/previous-app` before replacing it, and leave no extra `.app` behind.
+- [x] (claude, 2027-01-02) **Installed 97313bd23 in /Applications** on Bryan's yes. Previous app: `target/previous-app/PhotoCraft-jan02.zip`.
 - [ ] **Text Shape: try it by hand** (left from 2027-01-02: a scheduled run can't be given screen access). In a throwaway document: text on a
   line, a bend, inside a shape, inflate; close without saving. So far only command-line renders (looked at) and the four pointer UI tests passed.
   Same for the new preferences below: tests and offscreen pictures only, nothing tried in the running app, on a trackpad or on a touch screen.
 - [ ] **Preferences that need Bryan's decision.** `plug_ins.generator_enabled`: Image Assets works today but the stored value is off, so obeying
   it would switch it off. `integrations.allow_agent_control`, `integrations.control_port`, `plug_ins.allow_scripts_to_connect`: they open the app
   to outside control, untouched on purpose.
-- [x] (claude, 2027-01-02) **43 preferences that did nothing now work** (not installed; installing needs Bryan's yes). 14 of 141 are left: the four
+- [x] (claude, 2027-01-02) **43 preferences that did nothing now work** (installed 2027-01-02). 14 of 141 are left: the four
   above and these, still hidden in the dialog (`HIDDEN_UNTIL_IMPLEMENTED`) where they can't work here:
   `general.zoom_resizes_windows`, `workspace.open_documents_as_tabs`, `workspace.enable_floating_document_window_docking` (no real floating
   document windows); `enhanced_controls.rotate_view_with_trackpad` (the canvas can't rotate its view); `performance.cache_levels` (capping the
